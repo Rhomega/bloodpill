@@ -1,0 +1,18 @@
+/// The sums that make gray out of colors. ARM has its own in arm/gray.blood.
+namespace bpil
+
+/// Gray of eight pixels, as 32-bit numbers: (19595 r + 38470 g + 7471 b + 32768) >> 16. 38470 is over what a signed 16-bit
+/// factor holds, so green counts 38470 - 65536 times there and 65536 times by a shift.
+@inline(always) @overflow(wrap)
+fn gray8(v: simd<u8, 32>) -> simd<i32, 8> {
+    let u = b_u(v); let mask = std.simd.u32x8.splat(0xff00ffu32)
+    let rb = std.simd.i16x16.madd(i_s(u_i(u & mask)), pairs16(19595, 7471))
+    let g = std.simd.i16x16.madd(i_s(u_i(((u >> 8) & std.simd.u32x8.splat(255u32)) | std.simd.u32x8.splat(0x20000u32))), pairs16(-27066, 16384))
+    u_i(i_u(rb + g + u_i((u & std.simd.u32x8.splat(0xff00u32)) << 8)) >> 16)
+}
+/// 299 r + 587 g + 114 b.
+@inline(always) @overflow(wrap)
+fn thousand8(v: simd<u8, 32>) -> simd<i32, 8> {
+    let u = b_u(v)
+    std.simd.i16x16.madd(i_s(u_i(u & std.simd.u32x8.splat(0xff00ffu32))), pairs16(299, 114)) + std.simd.i16x16.madd(i_s(u_i((u >> 8) & std.simd.u32x8.splat(255u32))), pairs16(587, 0))
+}

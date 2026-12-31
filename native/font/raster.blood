@@ -1,0 +1,360 @@
+namespace font_raster
+
+const MAX_RASTER_DIM: i32 = 4096
+const FLATNESS_TOLERANCE: f32 = 0.125
+const BASELINE_SNAP_EPS: f32 = 1.0e-4
+
+@derive(Copy, Eq)
+priv struct LineEdge {
+    x0: f32 = 0.0
+    y0: f32 = 0.0
+    x1: f32 = 0.0
+    y1: f32 = 0.0
+}
+
+priv struct RasterScratch {
+    points: Vec<OutlinePoint> = []
+    contour_ends: Vec<u32> = []
+    flags: Vec<u8> = []
+    edges: Vec<LineEdge> = []
+    cov: Vec<f32> = []
+}
+
+// ── Outline-to-Edge Flattening (Quadratic Beziers + Implied Midpoints) ───────
+
+@inline(always)
+priv fn snap_baseline(y: f32) -> f32 {
+    if y > -BASELINE_SNAP_EPS && y < BASELINE_SNAP_EPS { 0.0 } else { y }
+}
+
+priv fn push_quad_edges(
+    x0: f32,
+    y0: f32,
+    cx: f32,
+    cy: f32,
+    x1: f32,
+    y1: f32,
+    mut edges: Vec<LineEdge>,
+) {
+    let ddx = x0 - 2.0 * cx + x1
+    let ddy = y0 - 2.0 * cy + y1
+    let d2 = ddx * ddx + ddy * ddy
+    if d2 <= 0.04 {
+        if y0 != y1 { edges.push(LineEdge { x0, y0, x1, y1 }) }
+        return
+    }
+
+    // Exact fourth-root thresholds: steps = ceil((4 * d2)^0.25) avoids 2x sqrt for 99% of UI curves!
+    let steps: u64 = if d2 <= 4.0 {
+        2
+    } else if d2 <= 20.25 {
+        3
+    } else if d2 <= 64.0 {
+        4
+    } else if d2 <= 156.25 {
+        5
+    } else if d2 <= 324.0 {
+        6
+    } else if d2 <= 1024.0 {
+        8
+    } else {
+        let dev = std.f32.sqrt(d2) * 0.25
+        let raw_steps = std.f32.ceil(std.f32.sqrt(dev / FLATNESS_TOLERANCE)).to_u64()
+        std.num.clamp(raw_steps, 9, 32)
+    }
+    let inv_n = 1.0 / steps.to_f32()
+    // Quadratic polynomial: P(t) = a*t^2 + b*t + P0, forward-differenced in O(1) adds per step.
+    let bx = 2.0 * (cx - x0)
+    let by = 2.0 * (cy - y0)
+    let dt2 = inv_n * inv_n
+    let step_dx = bx * inv_n + ddx * dt2
+    let step_dy = by * inv_n + ddy * dt2
+    let d2x = 2.0 * ddx * dt2
+    let d2y = 2.0 * ddy * dt2
+    let px = x0
+    let py = y0
+    for _ in 1..steps {
+        let nx = px + step_dx
+        let ny = py + step_dy
+        if py != ny { edges.push(LineEdge { x0: px, y0: py, x1: nx, y1: ny }) }
+        px = nx
+        py = ny
+        step_dx += d2x
+        step_dy += d2y
+    }
+    if py != y1 { edges.push(LineEdge { x0: px, y0: py, x1, y1 }) }
+}
+
+priv fn flatten_outline_into(
+    points: [OutlinePoint],
+    contour_ends: [u32],
+    scale: f32,
+    mut edges: Vec<LineEdge>,
+) {
+    edges.clear()
+    edges.reserve(points.len() * 2 + 8)
+
+    let start_idx: u64 = 0
+    for end_u32 in contour_ends {
+        let end_idx = end_u32.to_u64()
+        if end_idx < start_idx || end_idx >= points.len() {
+            start_idx = end_idx + 1
+            continue
+        }
+        let count = end_idx - start_idx + 1
+        if count < 2 {
+            start_idx = end_idx + 1
+            continue
+        }
+
+        let first = points[start_idx]
+        let last = points[end_idx]
+        let start_x: f32 = 0.0
+        let start_y: f32 = 0.0
+        let loop_from: u64 = start_idx
+        let loop_to: u64 = end_idx
+
+        if first.on_curve {
+            start_x = first.x * scale
+            start_y = snap_baseline(-(first.y * scale))
+            loop_from = start_idx + 1
+            loop_to = end_idx
+        } else if last.on_curve {
+            start_x = last.x * scale
+            start_y = snap_baseline(-(last.y * scale))
+            loop_from = start_idx
+            loop_to = end_idx - 1
+        } else {
+            start_x = ((last.x + first.x) * 0.5) * scale
+            start_y = snap_baseline(-(((last.y + first.y) * 0.5) * scale))
+            loop_from = start_idx
+            loop_to = end_idx
+        }
+
+        let cur_x = start_x
+        let cur_y = start_y
+        let has_ctrl = false
+        let ctrl_x: f32 = 0.0
+        let ctrl_y: f32 = 0.0
+
+        if loop_from <= loop_to {
+            for idx in loop_from..=loop_to {
+                let p = points[idx]
+                let px = p.x * scale
+                let py = snap_baseline(-(p.y * scale))
+                if p.on_curve {
+                    if has_ctrl {
+                        push_quad_edges(cur_x, cur_y, ctrl_x, ctrl_y, px, py, mut edges)
+                        has_ctrl = false
+                    } else if cur_y != py {
+                        edges.push(LineEdge { x0: cur_x, y0: cur_y, x1: px, y1: py })
+                    }
+                    cur_x = px
+                    cur_y = py
+                } else {
+                    if has_ctrl {
+                        let mid_x = (ctrl_x + px) * 0.5
+                        let mid_y = snap_baseline((ctrl_y + py) * 0.5)
+                        push_quad_edges(cur_x, cur_y, ctrl_x, ctrl_y, mid_x, mid_y, mut edges)
+                        cur_x = mid_x
+                        cur_y = mid_y
+                    }
+                    ctrl_x = px
+                    ctrl_y = py
+                    has_ctrl = true
+                }
+            }
+        }
+
+        // Close contour back to start point
+        if has_ctrl {
+            push_quad_edges(cur_x, cur_y, ctrl_x, ctrl_y, start_x, start_y, mut edges)
+        } else if cur_y != start_y {
+            edges.push(LineEdge { x0: cur_x, y0: cur_y, x1: start_x, y1: start_y })
+        }
+
+        start_idx = end_idx + 1
+    }
+}
+
+// ── Analytic Signed-Area Scanline Coverage Rasterizer ────────────────────────
+
+@inline(always)
+priv fn fast_floor_i32(v: f32) -> i32 {
+    if v >= 0.0 { v.to_i32() } else { std.f32.floor(v).to_i32() }
+}
+
+@overflow(wrap)
+priv fn rasterize_edges_with_scratch(
+    edges: [LineEdge],
+    mut cov: Vec<f32>,
+) -> RasterGlyph {
+    if edges.is_empty() { return RasterGlyph {} }
+
+    let min_x = edges[0].x0
+    let max_x = edges[0].x0
+    let min_y = edges[0].y0
+    let max_y = edges[0].y0
+    for e in edges {
+        let ex_lo = if e.x0 < e.x1 { e.x0 } else { e.x1 }
+        let ex_hi = if e.x0 > e.x1 { e.x0 } else { e.x1 }
+        let ey_lo = if e.y0 < e.y1 { e.y0 } else { e.y1 }
+        let ey_hi = if e.y0 > e.y1 { e.y0 } else { e.y1 }
+        if ex_lo < min_x { min_x = ex_lo }
+        if ex_hi > max_x { max_x = ex_hi }
+        if ey_lo < min_y { min_y = ey_lo }
+        if ey_hi > max_y { max_y = ey_hi }
+    }
+
+    // Tiny inward epsilon avoids 1px ghost rows/columns when grid-aligned baselines/stems land at N +/- 1e-6.
+    let ix0 = std.f32.floor(min_x + BASELINE_SNAP_EPS).to_i32()
+    let iy0 = std.f32.floor(min_y + BASELINE_SNAP_EPS).to_i32()
+    let ix1 = std.f32.ceil(max_x - BASELINE_SNAP_EPS).to_i32()
+    let iy1 = std.f32.ceil(max_y - BASELINE_SNAP_EPS).to_i32()
+
+    if ix1 <= ix0 || iy1 <= iy0 { return RasterGlyph {} }
+
+    let w_i32 = std.num.clamp(ix1.to_i64() - ix0.to_i64(), 1, MAX_RASTER_DIM.to_i64()).to_i32()
+    let h_i32 = std.num.clamp(iy1.to_i64() - iy0.to_i64(), 1, MAX_RASTER_DIM.to_i64()).to_i32()
+    let w = w_i32.to_u64()
+    let h = h_i32.to_u64()
+    let stride = w + 1
+    let need = h * stride
+
+    if cov.len() < need {
+        cov.reserve(need - cov.len())
+        while cov.len() < need {
+            cov.push(0.0)
+        }
+    }
+    let cov_s = cov.slice_mut(0, need)
+    for x in mut cov_s {
+        x = 0.0
+    }
+
+    let ox = ix0.to_f32()
+    let oy = iy0.to_f32()
+    let hf = h.to_f32()
+
+    for e in edges {
+        let ex0 = e.x0 - ox
+        let ey0 = e.y0 - oy
+        let ex1 = e.x1 - ox
+        let ey1 = e.y1 - oy
+
+        let dir: f32 = 1.0
+        let ax = ex0
+        let ay = ey0
+        let bx = ex1
+        let by = ey1
+        if ey0 > ey1 {
+            dir = -1.0
+            ax = ex1
+            ay = ey1
+            bx = ex0
+            by = ey0
+        }
+
+        if by <= 0.0 || ay >= hf { continue }
+
+        let dx_dy = (bx - ax) / (by - ay)
+        let row_start = std.num.max(0, fast_floor_i32(ay))
+        let row_end = std.num.min(h_i32 - 1, fast_floor_i32(by))
+        if row_start > row_end { continue }
+
+        let row_base = row_start.to_u64() * stride
+        let first_top = if ay > row_start.to_f32() { ay } else { row_start.to_f32() }
+        let cur_x = ax + (first_top - ay) * dx_dy
+
+        for row_i in row_start..=row_end {
+            let row_f = row_i.to_f32()
+            let y_top = if ay > row_f { ay } else { row_f }
+            let row_next = row_f + 1.0
+            let y_bot = if by < row_next { by } else { row_next }
+            let seg_dy = y_bot - y_top
+            if seg_dy <= 0.0 {
+                row_base += stride
+                continue
+            }
+
+            let xt = cur_x
+            let xb = if y_bot == by { bx } else { xt + seg_dy * dx_dy }
+            cur_x = xb
+
+            let signed_h = dir * seg_dy
+            let xl = if xt < xb { xt } else { xb }
+            let xr = if xt > xb { xt } else { xb }
+
+            let c0 = fast_floor_i32(xl)
+            let c1 = fast_floor_i32(xr)
+
+            if c0 == c1 || xr - xl <= 1.0e-6 {
+                if c0 < 0 {
+                    cov_s[row_base] += signed_h
+                } else if c0 < w_i32 {
+                    let x_mid = 0.5 * (xl + xr)
+                    let area = signed_h * ((c0 + 1).to_f32() - x_mid)
+                    let cu = c0.to_u64()
+                    cov_s[row_base + cu] += area
+                    cov_s[row_base + cu + 1] += signed_h - area
+                }
+            } else {
+                let inv_dx = 1.0 / (xr - xl)
+                let col_lo = if c0 > -1 { c0 } else { -1 }
+                let col_hi = if c1 < w_i32 { c1 } else { w_i32 }
+                if xl < 0.0 {
+                    let left_end = if xr < 0.0 { xr } else { 0.0 }
+                    let left_h = signed_h * ((left_end - xl) * inv_dx)
+                    cov_s[row_base] += left_h
+                }
+                let start_c = if col_lo > 0 { col_lo } else { 0 }
+                let end_c = if col_hi < w_i32 - 1 { col_hi } else { w_i32 - 1 }
+                if start_c <= end_c {
+                    for c in start_c..=end_c {
+                        let cf = c.to_f32()
+                        let sx0 = if xl > cf { xl } else { cf }
+                        let c_next = cf + 1.0
+                        let sx1 = if xr < c_next { xr } else { c_next }
+                        if sx1 <= sx0 { continue }
+                        let seg_h = signed_h * ((sx1 - sx0) * inv_dx)
+                        let area = seg_h * (c_next - 0.5 * (sx0 + sx1))
+                        let cu = c.to_u64()
+                        cov_s[row_base + cu] += area
+                        cov_s[row_base + cu + 1] += seg_h - area
+                    }
+                }
+            }
+            row_base += stride
+        }
+    }
+
+    // Prefix-sum each scanline and apply non-zero winding -> R8 alpha
+    let total_px = w * h
+    let alpha: Vec<u8> = Vec.filled(total_px, 0u8)
+    let dst = alpha.slice_mut(0, total_px)
+    let row_off: u64 = 0
+    for row in 0..h {
+        let row_cov = cov_s[row * stride..row * stride + w]
+        let acc: f32 = 0.0
+        for col in 0..w {
+            acc += row_cov[col]
+            let mag = if acc < 0.0 { -acc } else { acc }
+            if mag >= 0.998 {
+                dst[row_off + col] = 255u8
+            } else if mag > 0.002 {
+                dst[row_off + col] = (mag * 255.0 + 0.5).to_u8()
+            }
+        }
+        row_off += w
+    }
+
+    let bearing_y = if iy0 <= -2_147_483_647 { 2_147_483_647 } else { -iy0 }
+    RasterGlyph {
+        width: w.to_u32()
+        height: h.to_u32()
+        bearing_x: ix0
+        bearing_y
+        alpha
+    }
+}
+

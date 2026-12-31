@@ -1,0 +1,4 @@
+include LICENSE THIRD_PARTY.md README.md BENCHMARKS.md build.sh
+recursive-include native *
+recursive-include tests *.py *.sh
+prune native/.blood

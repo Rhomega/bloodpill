@@ -1,0 +1,94 @@
+namespace font_raster
+
+/// Typed OpenType/TrueType parsing errors.
+@derive(Eq, Show)
+pub enum Error {
+    Truncated(str)
+    InvalidMagic(u32)
+    MissingTable(str)
+    UnsupportedFormat(str)
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Truncated(ctx) => "font truncated: $ctx"
+        .InvalidMagic(m) => "invalid sfnt magic: $m"
+        .MissingTable(t) => "missing required font table: $t"
+        .UnsupportedFormat(msg) => "unsupported font format: $msg"
+    }
+}
+
+/// Anti-aliased R8 rasterized glyph bitmap.
+@derive(Eq, Show)
+pub struct RasterGlyph {
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub bearing_x: i32 = 0
+    pub bearing_y: i32 = 0
+    pub alpha: Vec<u8> = []
+}
+
+/// Parsed pure-Blood TrueType/OpenType font face.
+pub struct Font {
+    pub units_per_em: u16 = 1000u16
+    pub ascent: i16 = 800
+    pub descent: i16 = -200
+    pub line_gap: i16 = 0
+    pub cap_height: i16 = 700
+    pub num_glyphs: u16 = 0u16
+    priv x_min: i16 = 0
+    priv y_min: i16 = 0
+    priv x_max: i16 = 0
+    priv y_max: i16 = 0
+    priv ascii_gids: [u16; 128] = [0u16; 128]
+    priv ascii_advances: [u16; 128] = [0u16; 128]
+    priv ascii_kern: Vec<i16> = []
+    priv ascii_complex_lo: u64 = 0u64
+    priv ascii_complex_hi: u64 = 0u64
+    priv ascii_liga_lo: u64 = 0u64
+    priv ascii_liga_hi: u64 = 0u64
+    priv cmap_kind: u8 = 0u8
+    priv cmap0: Vec<u16> = []
+    priv cmap4_segs: Vec<Cmap4Seg> = []
+    priv cmap4_glyph_ids: Vec<u16> = []
+    priv cmap12_groups: Vec<Cmap12Group> = []
+    priv advance_widths: Vec<u16> = []
+    priv left_side_bearings: Vec<i16> = []
+    priv loca_offsets: Vec<u32> = []
+    priv sfnt_bytes: Vec<u8> = []
+    priv face_index: u32 = 0u32
+    priv has_fibrin: bool = false
+    priv glyf_offset: u64 = 0
+    priv glyf_length: u64 = 0
+    priv kern_pairs: Vec<KernPair> = []
+    priv gpos_lookups: Vec<GposLookup> = []
+    priv ligatures: Vec<LigatureRule> = []
+    priv ligature_index: Map<u16, Vec<u32>> = Map.new()
+}
+
+/// Parse a TrueType or OpenType font. The caller keeps the bytes; this copy holds what drawing needs.
+pub fn Font.parse(bytes: [u8], face_index: u32) -> Font fails { Error } {
+    let font = parse_sfnt(bytes, face_index)?
+    let copy_buf = std.bytes.Bytes.with_capacity(bytes.len())
+    copy_buf.push_bytes(bytes)
+    font.sfnt_bytes = std.bytes.Bytes.into_vec(move copy_buf)
+    font.face_index = face_index
+    font
+}
+pub fn Font.glyph_id(f: Font, cp: u32) -> u16 { font_glyph_id(f, cp) }
+pub fn Font.advance_width(f: Font, gid: u16) -> u16 { font_advance_width(f, gid) }
+pub fn Font.kerning(f: Font, left_gid: u16, right_gid: u16) -> i16 { font_kerning(f, left_gid, right_gid) }
+
+/// Memory reused from one glyph to the next.
+pub struct Scratch { priv s: RasterScratch = RasterScratch {} }
+pub fn Scratch.new() -> Scratch { Scratch {} }
+
+/// Draws one glyph at `px` pixels per em. Empty for a space.
+pub fn Font.draw(f: Font, gid: u16, px: f32, mut scratch: Scratch) -> RasterGlyph {
+    if !std.f32.is_finite(px) || px <= 0.0 || f.units_per_em == 0u16 || !font_has_glyf_outline(f, gid) { return RasterGlyph {} }
+    decode_glyph_into_scratch(f, gid, mut scratch.s)
+    if scratch.s.contour_ends.is_empty() { return RasterGlyph {} }
+    flatten_outline_into(scratch.s.points.view_of(), scratch.s.contour_ends.view_of(), px / f.units_per_em.to_f32(), mut scratch.s.edges)
+    if scratch.s.edges.is_empty() { return RasterGlyph {} }
+    rasterize_edges_with_scratch(scratch.s.edges.view_of(), mut scratch.s.cov)
+}

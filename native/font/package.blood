@@ -1,0 +1,7 @@
+/// adonm/blood-font-raster 0.2.0 (Apache-2.0), cut down to reading TrueType outlines and drawing them.
+/// Changed here: no text shaping, web fonts or glyph cache; coverage is linear like FreeType's; glyphs may be up to 4096 pixels.
+Package {
+    name: "font_raster"
+    src: "."
+    caps: []
+}

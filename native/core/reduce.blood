@@ -1,0 +1,237 @@
+/// Shrinking by whole factors: every result is the average of a block, rounded the way Pillow's reduce() rounds it.
+namespace bpil
+
+
+/// 2^24 / n as Pillow has it, from a division in 32-bit fractions.
+fn share_of(n: u64) -> u32 { (4294967296.0f32 / (n * 256).to_f32()).to_u32() }
+
+/// The box `x0, y0, bw, bh` of `s` (rows of `w` pixels) in blocks of `fx` by `fy`; blocks at the right and bottom edge may be smaller.
+/// `solid` sets every fourth byte to 255.
+@export("bp_reduce")
+pub fn bp_reduce(s: [u8], w: u64, px: u64, x0: u64, y0: u64, bw: u64, bh: u64, fx: u64, fy: u64, mut d: [u8], solid: bool) -> i32 {
+    let big: u64 = 1000000
+    if (px != 1 && px != 4) || fx == 0 || fy == 0 || bw == 0 || bh == 0 || w > big || bw > w || x0 > w - bw || y0 > big || bh > big || (y0 + bh) * w * px > s.len() { return -1 }
+    let ow = (bw - 1) / fx + 1; let oh = (bh - 1) / fy + 1; let nx = std.num.min<u64>(fx, bw); let ny = std.num.min<u64>(fy, bh)
+    if d.len() != ow * oh * px || nx * ny > 16000000 { return -1 }
+    let small = nx * ny <= 257; let full = bw / fx; let over = bw - full * fx
+    // Per pixel, two sums of 16 bits in one number: bytes 0 and 2 in `e`, 1 and 3 in `o`.
+    let e: Vec<u32> = Vec.filled(if small && px == 4 { bw + 8 } else { 0 }, 0u32); let o: Vec<u32> = Vec.filled(if small && px == 4 { bw + 8 } else { 0 }, 0u32)
+    let g: Vec<u16> = Vec.filled(if small && px == 1 { bw + 32 } else { 0 }, 0u16)
+    for y in 0..oh {
+        let rows = std.num.min<u64>(fy, bh - y * fy); let at = ((y0 + y * fy) * w + x0) * px; let out = y * ow * px
+        if !small { wide_blocks(s, at, w * px, bw, px, fx, rows, mut d[out..out + ow * px]) }
+        else if px == 4 && fx == 2 && over == 0 && full >= 8 && shift_of(2 * rows) > 0 { halve4(s, at, w * 4, full, rows, shift_of(2 * rows), mut d[out..out + full * 4]) }
+        else if px == 4 {
+            down_sums(s, at, w * 4, bw, rows, mut e.view_of_mut(), mut o.view_of_mut())
+            along(mut e.view_of_mut(), full, fx); along(mut o.view_of_mut(), full, fx)
+            finish4(e.view_of(), o.view_of(), full, fx * rows, mut d[out..out + full * 4])
+            if over > 0 {
+                let a: u32 = 0; let b: u32 = 0
+                // `along` only writes ahead of what it reads, so the last few are still there.
+                for k in full * fx..bw { a += e[k]; b += o[k] }
+                finish4([a], [b], 1, over * rows, mut d[out + full * 4..out + ow * 4])
+            }
+        } else if fx == 2 && over == 0 && full >= 32 && shift_of(2 * rows) > 0 { halve1(s, at, w, full, rows, shift_of(2 * rows).to_u16(), mut d[out..out + full]) }
+        else {
+            let last: u32 = 0
+            for r in 0..rows { let from = at + r * w; for v in s[from + full * fx..from + bw] { last += v.to_u32() } }
+            if fx % 2 == 0 { gray_twos(s, at, w, full * fx / 2, rows, mut g.view_of_mut()); along16(mut g.view_of_mut(), full, fx / 2) }
+            else { gray_sums(s, at, w, full * fx, rows, mut g.view_of_mut()); along16(mut g.view_of_mut(), full, fx) }
+            finish1(g.view_of(), full, fx * rows, mut d[out..out + full])
+            if over > 0 { let n = over * rows; d[out + full] = (((last + (n / 2).to_u32()) * share_of(n)) >> 24).to_u8() }
+        }
+        if solid && px == 4 { solid_row(mut d[out..out + ow * 4]) }
+    }
+    1
+}
+fn solid_row(mut d: [u8]) {
+    let m = std.simd.u32x8.splat(0xff000000u32); let i: u64 = 0; let n = d.len()
+    while i + 32 <= n { (std.simd.u32x8.load(d, i) | m).store(mut d, i); i += 32 }
+    while i < n { d[i + 3] = 255u8; i += 4 }
+}
+/// Two pixels across and 1, 2, 4 or more down, where the average is a shift: the usual case, straight from source to result.
+@overflow(wrap)
+fn halve4(s: [u8], at: u64, step: u64, n: u64, rows: u64, by: u32, mut d: [u8]) {
+    let i: u64 = 0; let m = std.simd.u32x8.splat(0xff00ffu32); let half = std.simd.u32x8.splat((rows.to_u32()) * 0x10001u32)
+    while i < n {
+        if i + 8 > n { i = n - 8 }
+        let a = std.simd.u32x8.splat(0u32); let b = a; let f = a; let g = a; let p = at + i * 8
+        for _ in 0..rows {
+            let u = std.simd.u32x8.load(s, p); let v = std.simd.u32x8.load(s, p + 32)
+            a = a + (u & m); b = b + ((u >> 8) & m); f = f + (v & m); g = g + ((v >> 8) & m); p += step
+        }
+        let q = ((twos_in(a, f) + half) >> by) & m; let r = ((twos_in(b, g) + half) >> by) & m
+        cross(u_b(q | (r << 8))).store(mut d, i * 4)
+        i += 8
+    }
+}
+@overflow(wrap)
+fn halve1(s: [u8], at: u64, step: u64, n: u64, rows: u64, by: u16, mut d: [u8]) {
+    let i: u64 = 0; let half = i16s(rows.to_i32())
+    while i < n {
+        if i + 32 > n { i = n - 32 }
+        let a = half; let b = half; let p = at + i * 2
+        for _ in 0..rows { let u = std.simd.u8x32.load(s, p); let v = std.simd.u8x32.load(s, p + 32); a = a + evens(u) + odds(u); b = b + evens(v) + odds(v); p += step }
+        cross(packus(shr16(a, by), shr16(b, by))).store(mut d, i)
+        i += 32
+    }
+}
+/// Neighbors added up within each 16-byte half: two of `a`, two of `b`.
+@inline(always) @overflow(wrap)
+fn twos_in(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> {
+    let x = a.to_array(); let y = b.to_array()
+    std.simd.u32x8.from_array([x[0], x[2], y[0], y[2], x[4], x[6], y[4], y[6]]) + std.simd.u32x8.from_array([x[1], x[3], y[1], y[3], x[5], x[7], y[5], y[7]])
+}
+@overflow(wrap)
+fn down_sums(s: [u8], at: u64, step: u64, n: u64, rows: u64, mut e: [u32], mut o: [u32]) {
+    let i: u64 = 0; let m = std.simd.u32x8.splat(0xff00ffu32)
+    while i + 8 <= n {
+        let a = std.simd.u32x8.splat(0u32); let b = a; let p = at + i * 4
+        for _ in 0..rows { let v = std.simd.u32x8.load(s, p); a = a + (v & m); b = b + ((v >> 8) & m); p += step }
+        std.simd.u32x8.store_slice(a, mut e, i); std.simd.u32x8.store_slice(b, mut o, i)
+        i += 8
+    }
+    while i < n {
+        let a: u32 = 0; let b: u32 = 0
+        for r in 0..rows { let v = std.bytes.load_u32_le(s, at + i * 4 + r * step); a += v & 0xff00ffu32; b += (v >> 8) & 0xff00ffu32 }
+        e[i] = a; o[i] = b; i += 1
+    }
+}
+@overflow(wrap)
+fn gray_sums(s: [u8], at: u64, step: u64, n: u64, rows: u64, mut g: [u16]) {
+    let i: u64 = 0
+    while i + 16 <= n {
+        let a = std.simd.i16x16.splat(0i16); let p = at + i
+        for _ in 0..rows { a = a + std.simd.i16x16.widen_u8(std.simd.u8x16.load(s, p)); p += step }
+        std.simd.u16x16.store_slice(s_w(a), mut g, i)
+        i += 16
+    }
+    while i < n { let a: u16 = 0; for r in 0..rows { a += s[at + i + r * step].to_u16() }; g[i] = a; i += 1 }
+}
+/// The same with neighbors added in pairs, which needs no bytes moved.
+@overflow(wrap)
+fn gray_twos(s: [u8], at: u64, step: u64, n: u64, rows: u64, mut g: [u16]) {
+    let i: u64 = 0
+    while i + 16 <= n {
+        let a = std.simd.i16x16.splat(0i16); let p = at + i * 2
+        for _ in 0..rows { let v = std.simd.u8x32.load(s, p); a = a + evens(v) + odds(v); p += step }
+        std.simd.u16x16.store_slice(s_w(a), mut g, i)
+        i += 16
+    }
+    while i < n { let a: u16 = 0; for r in 0..rows { let p = at + i * 2 + r * step; a += s[p].to_u16() + s[p + 1].to_u16() }; g[i] = a; i += 1 }
+}
+/// How often 2 goes into a power of two; 0 for other numbers.
+fn shift_of(n: u64) -> u32 { for k in 1u32..9 { if n == (1u64 << k) { return k } }; 0 }
+/// Adds up every `f` numbers, in place.
+@overflow(wrap)
+fn along(mut v: [u32], n: u64, f: u64) {
+    if f == 1 { return }
+    let i: u64 = 0
+    if f == 2 || f == 4 {
+        while i + 8 <= n {
+            let r = if f == 2 { every_two(v, i * 2) } else {
+                let a = every_two(v, i * 4).to_array(); let b = every_two(v, i * 4 + 16).to_array()
+                std.simd.u32x8.from_array([a[0], a[2], a[4], a[6], b[0], b[2], b[4], b[6]]) + std.simd.u32x8.from_array([a[1], a[3], a[5], a[7], b[1], b[3], b[5], b[7]])
+            }
+            std.simd.u32x8.store_slice(r, mut v, i); i += 8
+        }
+    }
+    while i < n { let a: u32 = 0; let from = i * f; for x in v[from..from + f] { a += x }; v[i] = a; i += 1 }
+}
+@inline(always) @overflow(wrap)
+fn every_two(v: [u32], at: u64) -> simd<u32, 8> {
+    let a = std.simd.u32x8.load_slice(v, at).to_array(); let b = std.simd.u32x8.load_slice(v, at + 8).to_array()
+    std.simd.u32x8.from_array([a[0], a[2], a[4], a[6], b[0], b[2], b[4], b[6]]) + std.simd.u32x8.from_array([a[1], a[3], a[5], a[7], b[1], b[3], b[5], b[7]])
+}
+@overflow(wrap)
+fn along16(mut v: [u16], n: u64, f: u64) {
+    if f == 1 { return }
+    let i: u64 = 0
+    if f == 2 || f == 4 {
+        while i + 16 <= n {
+            let r = if f == 2 { two16(v, i * 2) } else { join_twos(two16(v, i * 4), two16(v, i * 4 + 32)) }
+            std.simd.u16x16.store_slice(r, mut v, i); i += 16
+        }
+    }
+    while i < n { let a: u16 = 0; let from = i * f; for x in v[from..from + f] { a += x }; v[i] = a; i += 1 }
+}
+@inline(always) @overflow(wrap)
+fn two16(v: [u16], at: u64) -> simd<u16, 16> { join_twos(std.simd.u16x16.load_slice(v, at), std.simd.u16x16.load_slice(v, at + 16)) }
+/// Neighbors added up: first those of `a`, then those of `b`.
+@inline(always) @overflow(wrap)
+fn join_twos(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> {
+    let x = s_i(w_s(a)); let y = s_i(w_s(b)); let m = std.simd.i32x8.splat(65535)
+    let p = i_u(s_i(packs32u((x & m) + u_i(i_u(x) >> 16), (y & m) + u_i(i_u(y) >> 16)))).to_array()
+    s_w(i_s(u_i(std.simd.u32x8.from_array([p[0], p[1], p[4], p[5], p[2], p[3], p[6], p[7]]))))
+}
+/// 32-bit numbers below 2^16 to 16 bits, lane by lane.
+@inline(always)
+fn packs32u(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i16, 16> {
+    let x = i_s(a).to_array(); let y = i_s(b).to_array()
+    std.simd.i16x16.from_array([x[0], x[2], x[4], x[6], y[0], y[2], y[4], y[6], x[8], x[10], x[12], x[14], y[8], y[10], y[12], y[14]])
+}
+@overflow(wrap)
+fn finish4(e: [u32], o: [u32], n: u64, count: u64, mut d: [u8]) {
+    let k = share_of(count); let half = (count / 2).to_u32(); let i: u64 = 0
+    let kk = std.simd.u32x8.splat(k); let hh = std.simd.u32x8.splat(half * 0x10001u32); let m = std.simd.u32x8.splat(65535u32); let top = std.simd.u32x8.splat(0xff000000u32)
+    let by = shift_of(count); let two = std.simd.u32x8.splat(0xff00ffu32)
+    while by > 0 && i + 8 <= n {
+        let a = std.simd.u32x8.load_slice(e, i) + hh; let b = std.simd.u32x8.load_slice(o, i) + hh
+        (((a >> by) & two) | (((b >> by) & two) << 8)).store(mut d, i * 4)
+        i += 8
+    }
+    while i + 8 <= n {
+        let a = std.simd.u32x8.load_slice(e, i) + hh; let b = std.simd.u32x8.load_slice(o, i) + hh
+        let r = ((a & m) * kk) >> 24; let g = ((b & m) * kk) >> 24; let bl = ((a >> 16) * kk) >> 24; let al = ((b >> 16) * kk) & top
+        (r | (g << 8) | (bl << 16) | al).store(mut d, i * 4)
+        i += 8
+    }
+    while i < n {
+        let a = e[i]; let b = o[i]
+        d[i * 4] = ((((a & 65535) + half) * k) >> 24).to_u8(); d[i * 4 + 1] = ((((b & 65535) + half) * k) >> 24).to_u8()
+        d[i * 4 + 2] = (((a >> 16) + half) * k >> 24).to_u8(); d[i * 4 + 3] = (((b >> 16) + half) * k >> 24).to_u8()
+        i += 1
+    }
+}
+@overflow(wrap)
+fn finish1(g: [u16], n: u64, count: u64, mut d: [u8]) {
+    let k = share_of(count); let half = (count / 2).to_u32(); let i: u64 = 0
+    let kk = std.simd.u32x8.splat(k); let hh = std.simd.u32x8.splat(half); let m = std.simd.u32x8.splat(65535u32)
+    let by = shift_of(count).to_u16(); let h16 = i16s(half.to_i32())
+    while by > 0 && i + 32 <= n {
+        let a = shr16(add16(w_s(std.simd.u16x16.load_slice(g, i)), h16), by); let b = shr16(add16(w_s(std.simd.u16x16.load_slice(g, i + 16)), h16), by)
+        cross(packus(a, b)).store(mut d, i)
+        i += 32
+    }
+    while i + 32 <= n {
+        let a = i_u(s_i(w_s(std.simd.u16x16.load_slice(g, i)))); let b = i_u(s_i(w_s(std.simd.u16x16.load_slice(g, i + 16))))
+        // Two numbers of 16 bits at a time stay where they are; packing brings the bytes together.
+        let x = ((((a & m) + hh) * kk) >> 24) | ((((((a >> 16) + hh) * kk) >> 24)) << 16)
+        let y = ((((b & m) + hh) * kk) >> 24) | ((((((b >> 16) + hh) * kk) >> 24)) << 16)
+        cross(packus(i_s(u_i(x)), i_s(u_i(y)))).store(mut d, i)
+        i += 32
+    }
+    while i < n { d[i] = (((g[i].to_u32() + half) * k) >> 24).to_u8(); i += 1 }
+}
+/// Blocks of more than 257 pixels, whose sums need more than 16 bits.
+@overflow(wrap)
+fn wide_blocks(s: [u8], at: u64, step: u64, bw: u64, px: u64, fx: u64, rows: u64, mut d: [u8]) {
+    for x in 0..d.len() / px {
+        let cols = std.num.min<u64>(fx, bw - x * fx); let n = cols * rows; let k = share_of(n); let half = (n / 2).to_u32()
+        if px == 1 {
+            let t = half
+            for r in 0..rows { let from = at + r * step + x * fx; for v in s[from..from + cols] { t += v.to_u32() } }
+            d[x] = ((t * k) >> 24).to_u8()
+        } else {
+            let c: [u32; 4] = [half; 4]
+            let a = std.simd.u32x8.splat(0u32); let b = a; let f = a; let g = a; let w = std.simd.u32x8.splat(255u32)
+            for r in 0..rows {
+                let from = at + r * step + x * fx * 4; let i: u64 = 0
+                while i + 8 <= cols { let v = std.simd.u32x8.load(s, from + i * 4); a = a + (v & w); b = b + ((v >> 8) & w); f = f + ((v >> 16) & w); g = g + (v >> 24); i += 8 }
+                while i < cols { for q in 0..4u64 { c[q] += s[from + i * 4 + q].to_u32() }; i += 1 }
+            }
+            let l = [a.to_array(), b.to_array(), f.to_array(), g.to_array()]
+            for q in 0..4u64 { let t = c[q]; for v in l[q] { t += v }; d[x * 4 + q] = ((t * k) >> 24).to_u8() }
+        }
+    }
+}

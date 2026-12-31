@@ -1,0 +1,155 @@
+/// Written for bloodpill: decodes a PNG's IDAT run into unfiltered scanlines, keeping every
+/// source layout (palette indexes, packed bits, 16-bit samples) instead of converting to RGBA.
+namespace image
+
+pub const NATIVE_MAX_BYTES: u64 = 268_435_456
+
+pub struct NativePng {
+    /// Scanlines, each with one leading filter byte. Adam7 passes follow one another.
+    raw: Vec<u8>,
+    /// Offset in the input of the last IDAT chunk's CRC.
+    tail: u64,
+}
+
+@derive(Copy, Eq)
+pub struct NativePass { x0: u32, y0: u32, dx: u32, dy: u32, w: u32, h: u32, at: u64, row_bytes: u64 }
+
+priv fn native_channels(depth: u32, color: u8) -> Option<u32> {
+    match color {
+        0 => if depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16 { .Some(1) } else { .None },
+        2 => if depth == 8 || depth == 16 { .Some(3) } else { .None },
+        3 => if depth == 1 || depth == 2 || depth == 4 || depth == 8 { .Some(1) } else { .None },
+        4 => if depth == 8 || depth == 16 { .Some(2) } else { .None },
+        6 => if depth == 8 || depth == 16 { .Some(4) } else { .None },
+        _ => .None,
+    }
+}
+
+/// The passes an image has, in stream order: one, or the non-empty ones of Adam7's seven.
+pub fn native_passes(w: u32, h: u32, depth: u32, color: u8, interlace: u8) -> Vec<NativePass> fails { Error } {
+    let .Some(channels) = native_channels(depth, color) else { fail Error.Unsupported }
+    if interlace > 1 { fail Error.Unsupported }
+    if w == 0 || h == 0 || w > 0x7fff_ffff || h > 0x7fff_ffff { fail Error.Malformed }
+    let _ = pixel_bytes(w, h, MAX_RASTER_PIXELS)?
+    let expected = png_raw_size(w, h, channels, depth, interlace)?
+    if expected > NATIVE_MAX_BYTES { fail Error.PixelLimit { w, h } }
+    let out: Vec<NativePass> = []
+    if interlace == 0 {
+        out.push(NativePass { x0: 0, y0: 0, dx: 1, dy: 1, w, h, at: 0, row_bytes: png_row_bytes(w, channels, depth) })
+        return out
+    }
+    let at: u64 = 0
+    for base in ADAM7 {
+        let (pw, ph) = pass_size(w, h, base.x0, base.y0, base.dx, base.dy)
+        if pw == 0 || ph == 0 { continue }
+        let row_bytes = png_row_bytes(pw, channels, depth)
+        out.push(NativePass { x0: base.x0, y0: base.y0, dx: base.dx, dy: base.dy, w: pw, h: ph, at, row_bytes })
+        at += (row_bytes + 1) * ph.to_u64()
+    }
+    out
+}
+
+/// Undoes the filters of `h` rows in place. Each row starts at `at + 1`, behind its filter byte.
+priv fn native_unfilter(mut raw: [u8], at: u64, row: u64, h: u64, bpp: u64) fails { Error } {
+    let stride = row + 1
+    if at > raw.len() || (raw.len() - at) / stride < h { fail Error.Malformed }
+    let y: u64 = 0
+    while y < h {
+        let src = at + y * stride + 1
+        let f = raw[src - 1]
+        if y > 0 && h - y >= 8 && row >= 48 && bpp <= 4 {
+            let same = true
+            let up_paeth = true
+            let mask: u8 = 0
+            for k in 0..8u64 {
+                let fk = raw[src + stride * k - 1]
+                if fk != f { same = false }
+                if fk == 4 { mask |= 1u8 << k.to_u8() } else if fk != 2 { up_paeth = false }
+            }
+            if same && (f == 3 || f == 4) && bpp == 1 {
+                png_wave8_bpp1(mut raw, src, src - stride, stride, row, f)
+                y += 8
+                continue
+            }
+            if up_paeth && mask != 0 && bpp == 2 {
+                png_wave8_bpp2_up_paeth(mut raw, src, src - stride, stride, row, mask)
+                y += 8
+                continue
+            }
+            if same && f == 4 && bpp == 3 {
+                png_wave8_rgb(mut raw, src, src - stride, stride, row, f)
+                y += 8
+                continue
+            }
+            if same && f == 3 && bpp == 3 {
+                png.wave8_rgb_avg(mut raw, src, src - stride, stride, row)
+                y += 8
+                continue
+            }
+            if same && f == 4 && bpp == 4 {
+                png_wave8_rgba(mut raw, src, src - stride, stride, row, f)
+                y += 8
+                continue
+            }
+        }
+        if y > 0 && h - y >= 4 && row >= 48 && (f == 3 || f == 4) && (bpp == 3 || bpp == 4)
+            && raw[src + stride - 1] == f && raw[src + stride * 2 - 1] == f && raw[src + stride * 3 - 1] == f
+        {
+            if bpp == 3 {
+                png_wave4_rgb(mut raw, src, src - stride, stride, row, f)
+            } else {
+                png_wave4_rgba(mut raw, src, src - stride, stride, row, f)
+            }
+            y += 4
+            continue
+        }
+        if y > 0 && h - y >= 2 && row >= 16 && (f == 3 || f == 4) && bpp == 8 && raw[src + stride - 1] == f {
+            png_wave2_bpp8(mut raw, src, src - stride, stride, row, f)
+            y += 2
+            continue
+        }
+        png_unfilter_row(mut raw, f, src, src, if y > 0 { src - stride } else { 0 }, row, bpp, y > 0)?
+        y += 1
+    }
+}
+
+/// `data` starts at the first IDAT chunk's payload, `first_len` bytes long, and may run on to the
+/// end of the file. Every IDAT CRC and the zlib checksum must match, and the stream must hold
+/// exactly the bytes the header promises; anything else fails and the caller uses Pillow.
+pub fn png_native(data: [u8], first_len: u64, passes: [NativePass], depth: u32, color: u8) -> NativePng fails { Error } {
+    let .Some(channels) = native_channels(depth, color) else { fail Error.Unsupported }
+    let n = passes.len()
+    if n == 0 { fail Error.Malformed }
+    let expected = passes[n - 1].at + (passes[n - 1].row_bytes + 1) * passes[n - 1].h.to_u64()
+    if data.len() < 4 || first_len > data.len() - 4 || first_len > PNG_MAX_IDAT_BYTES { fail Error.Malformed }
+    let name_crc = image.png.crc32_from(0, b"IDAT")
+    if be32(data, first_len) != image.png.crc32_from(name_crc, data[0..first_len]) { fail Error.Malformed }
+    let tail = first_len
+    let spill: Vec<u8> = []
+    let chunks: u64 = 1
+    while data.len() - tail >= 12 && data[tail + 8..tail + 12].eq(b"IDAT") {
+        let at = tail + 4
+        let len = be32(data, at).to_u64()
+        let room = data.len() - at - 8
+        if room < 4 || len > room - 4 { fail Error.Malformed }
+        let end = at + 8 + len
+        if be32(data, end) != image.png.crc32_from(0, data[at + 4..end]) { fail Error.Malformed }
+        if chunks == 1 {
+            spill.reserve_u8(png_sum_idat_len(data, at, first_len, PNG_MAX_IDAT_BYTES, 1_000_000))
+            spill.push_bytes(data[0..first_len])
+        }
+        if len > PNG_MAX_IDAT_BYTES - spill.len() { fail Error.Malformed }
+        spill.push_bytes(data[at + 8..end])
+        chunks += 1
+        tail = end
+    }
+    let zbytes: [u8] = if chunks > 1 { spill.view_of() } else { data[0..first_len] }
+    let raw = png.inflate_rows(zbytes, expected, chunks + 16)?
+    if raw.len() != expected { fail Error.Malformed }
+    let bpp = std.num.max<u64>(1, (channels * depth).to_u64() / 8)
+    {
+        let rows = raw.view_of_mut()
+        for p in passes { native_unfilter(mut rows, p.at, p.row_bytes, p.h.to_u64(), bpp)? }
+    }
+    NativePng { raw: move raw, tail }
+}

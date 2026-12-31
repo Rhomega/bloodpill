@@ -1,0 +1,8 @@
+/// The C exports that Python's Python layer calls.
+Package {
+    name: "bpil"
+    src: "."
+    caps: []
+    deps: [ Dep { name: "image" }, Dep { name: "font_raster" } ]
+    ffi: Ffi { symbols: ["bp_*"] }
+}

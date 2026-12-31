@@ -1,0 +1,477 @@
+/// Lines, boxes, polygons and ellipses, pixel for pixel as Pillow draws them (its Draw.c, ported).
+/// Images are rows of 1 or 4 bytes per pixel with no gap between rows.
+namespace bpil
+
+/// What to draw with, and the box (inclusive) that nothing may leave. `skew`: how far the pixels start past a 32-byte line.
+/// `only`: stay inside the shape that goes along. `list`: write down the stretches instead of painting them.
+@derive(Copy)
+struct Pen { w: i32, h: i32, bpp: u64, ink: u32, blend: bool, x0: i32, y0: i32, x1: i32, y1: i32, skew: u64, only: bool, list: bool }
+
+/// The inside of a shape: for row `y`, the stretches `spans[start[y - top]..start[y - top + 1]]`, from left to right.
+struct Inside { top: i32, start: Vec<u32>, spans: Vec<(i32, i32)> }
+fn nowhere() -> Inside { Inside { top: 0, start: Vec.with_capacity<u32>(0), spans: Vec.with_capacity<(i32, i32)>(0) } }
+
+@derive(Copy)
+struct Edge { x0: i32, y0: i32, xmin: i32, ymin: i32, xmax: i32, ymax: i32, dx: f32 }
+
+@inline(always)
+fn mix(a: u32, was: u8, ink: u32) -> u8 { let t = was.to_u32() * (255 - a) + ink * a + 128; (((t >> 8) + t) >> 8).to_u8() }
+
+@inline(always)
+fn put(mut d: [u8], at: u64, p: Pen) {
+    if p.bpp == 1 { d[at] = (p.ink & 255).to_u8(); return }
+    if p.blend {
+        let a = p.ink >> 24
+        d[at] = mix(a, d[at], p.ink & 255); d[at + 1] = mix(a, d[at + 1], (p.ink >> 8) & 255); d[at + 2] = mix(a, d[at + 2], (p.ink >> 16) & 255)
+        return
+    }
+    std.bytes.store_u32_le_slice(mut d, at, p.ink)
+}
+
+fn point(mut d: [u8], p: Pen, m: view Inside, x: i32, y: i32) {
+    if p.only || p.list { hline(mut d, p, m, x, y, x); return }
+    if x < p.x0 || x > p.x1 || y < p.y0 || y > p.y1 { return }
+    put(mut d, (y.to_u64() * p.w.to_u64() + x.to_u64()) * p.bpp, p)
+}
+
+fn hline(mut d: [u8], p: Pen, m: view Inside, a: i32, y: i32, b: i32) {
+    if y < p.y0 || y > p.y1 { return }
+    let x0 = std.num.max<i32>(a, p.x0); let x1 = std.num.min<i32>(b, p.x1)
+    if x0 > x1 { return }
+    if p.only {
+        let k = y - m.top
+        if k < 0 || k.to_u64() + 1 >= m.start.len() { return }
+        for i in m.start[k.to_u64()]..m.start[k.to_u64() + 1] {
+            let (u, v) = m.spans[i.to_u64()]
+            if u > x1 { return }
+            if v >= x0 { paint(mut d, p, std.num.max<i32>(u, x0), y, std.num.min<i32>(v, x1)) }
+        }
+        return
+    }
+    if p.list {
+        let n = std.bytes.load_u64_le(d, 0); let at = 16 + n * 16
+        if at + 16 <= d.len() { std.bytes.store_u32_le_slice(mut d, at, y.to_u32()); std.bytes.store_u32_le_slice(mut d, at + 4, x0.to_u32()); std.bytes.store_u32_le_slice(mut d, at + 8, x1.to_u32()) }
+        std.bytes.store_u64_le_slice(mut d, 0, n + 1)
+        return
+    }
+    paint(mut d, p, x0, y, x1)
+}
+/// The upright side of a box, 2 or 3 pixels wide: two overlapping stores of one color a row. False when it isn't that simple.
+fn upright(mut d: [u8], p: Pen, x0: i32, x1: i32, from: i32, to: i32) -> bool {
+    let n = x1 - x0 + 1
+    if p.bpp != 4 || (n != 2 && n != 3) || x0 < p.x0 || x1 > p.x1 { return false }
+    let y0 = std.num.max<i32>(from, p.y0); let y1 = std.num.min<i32>(to, p.y1)
+    if y0 > y1 { return true }
+    let two = p.ink.to_u64() | (p.ink.to_u64() << 32)
+    let row = p.w.to_u64() * 4; let at = y0.to_u64() * row + x0.to_u64() * 4; let more = (n - 2).to_u64() * 4
+    for _ in 0..(y1 - y0 + 1).to_u64() {
+        std.bytes.store_u64_le_slice(mut d, at, two); std.bytes.store_u64_le_slice(mut d, at + more, two)
+        at += row
+    }
+    true
+}
+
+@inline(always)
+fn paint(mut d: [u8], p: Pen, x0: i32, y: i32, x1: i32) {
+    let at = (y.to_u64() * p.w.to_u64() + x0.to_u64()) * p.bpp
+    let n = (x1 - x0 + 1).to_u64() * p.bpp
+    if n >= 32 && !p.blend {
+        let v = if p.bpp == 1 { b_u(std.simd.u8x32.splat((p.ink & 255).to_u8())) } else { std.simd.u32x8.splat(p.ink) }
+        let end = at + n
+        v.store(mut d, at)
+        // From here on whole 32-byte lines, which are written faster; a color of four bytes needs its place kept.
+        let i = at + 32 - (at + p.skew) % 32
+        if p.bpp == 4 && p.skew % 4 != 0 { i = at + 32 }
+        while i + 128 <= end { v.store(mut d, i); v.store(mut d, i + 32); v.store(mut d, i + 64); v.store(mut d, i + 96); i += 128 }
+        while i + 32 <= end { v.store(mut d, i); i += 32 }
+        v.store(mut d, end - 32)
+        return
+    }
+    if p.bpp == 1 { let v = (p.ink & 255).to_u8(); for i in 0..n { d[at + i] = v }; return }
+    if !p.blend {
+        // Two stores that overlap cover any short stretch.
+        let two = p.ink.to_u64() | (p.ink.to_u64() << 32)
+        if n >= 16 { let v = std.simd.u32x4.splat(p.ink); v.store(mut d, at); v.store(mut d, at + n - 16) }
+        else if n >= 8 { std.bytes.store_u64_le_slice(mut d, at, two); std.bytes.store_u64_le_slice(mut d, at + n - 8, two) }
+        else { std.bytes.store_u32_le_slice(mut d, at, p.ink) }
+        return
+    }
+    let i: u64 = 0
+    while i < n { put(mut d, at + i, p); i += 4 }
+}
+
+fn line(mut d: [u8], p: Pen, m: view Inside, ax: i32, ay: i32, bx: i32, by: i32) {
+    let x = ax; let y = ay
+    let dy = by - ay; let dx = bx - ax
+    if dy == 0 {
+        if dx > 0 { hline(mut d, p, m, ax, ay, bx - 1) } else if dx < 0 { hline(mut d, p, m, bx + 1, ay, ax) }
+        return
+    }
+    let ys: i32 = if dy < 0 { -1 } else { 1 }; let xs: i32 = if dx < 0 { -1 } else { 1 }
+    dy = dy.abs(); dx = dx.abs()
+    if !p.blend && !p.only && !p.list && std.num.min<i32>(ax, bx) >= p.x0 && std.num.max<i32>(ax, bx) <= p.x1 && std.num.min<i32>(ay, by) >= p.y0 && std.num.max<i32>(ay, by) <= p.y1 {
+        // All of it is inside: step from pixel to pixel.
+        let long = if dx > dy { xs } else { ys * p.w }; let short = if dx > dy { ys * p.w } else { xs }
+        let n = std.num.max<i32>(dx, dy); let m2 = std.num.min<i32>(dx, dy) * 2; let e = m2 - n; let n2 = n * 2
+        let at = ay.to_i64() * p.w.to_i64() + ax.to_i64()
+        for _ in 0..n {
+            if p.bpp == 4 { std.bytes.store_u32_le_slice(mut d, at.to_u64() * 4, p.ink) } else { d[at.to_u64()] = (p.ink & 255).to_u8() }
+            if e >= 0 && m2 > 0 { at += short.to_i64(); e -= n2 }
+            e += m2; at += long.to_i64()
+        }
+        return
+    }
+    if dx > dy {
+        let n = dx; dy += dy
+        let e = dy - dx; dx += dx
+        for _ in 0..n { point(mut d, p, m, x, y); if e >= 0 { y += ys; e -= dx }; e += dy; x += xs }
+    } else {
+        let n = dy; dx += dx
+        let e = dx - dy; dy += dy
+        for _ in 0..n { point(mut d, p, m, x, y); if dx > 0 && e >= 0 { x += xs; e -= dy }; e += dx; y += ys }
+    }
+}
+
+fn round_away(v: f64) -> i32 { if v >= 0.0 { (v + 0.5).floor().to_i32() } else { -((-v + 0.5).floor().to_i32()) } }
+fn round_toward(v: f64) -> i32 { if v >= 0.0 { (v - 0.5).ceil().to_i32() } else { -((-v - 0.5).ceil().to_i32()) } }
+
+fn edge(x0: i32, y0: i32, x1: i32, y1: i32) -> Edge {
+    Edge {
+        x0, y0, xmin: std.num.min<i32>(x0, x1), xmax: std.num.max<i32>(x0, x1), ymin: std.num.min<i32>(y0, y1), ymax: std.num.max<i32>(y0, y1),
+        dx: if y0 == y1 { 0.0f32 } else { (x1 - x0).to_f32() / (y1 - y0).to_f32() },
+    }
+}
+fn at_row(e: Edge, y: i32) -> f32 { (y - e.y0).to_f32() * e.dx + e.x0.to_f32() }
+fn round32(v: f32) -> f32 { round_away(v.to_f64()).to_f32() }
+
+/// Flat edges on row `y`, each from where the row is already painted.
+fn flats(mut d: [u8], p: Pen, m: view Inside, es: [Edge], y: i32, pos: i32) -> i32 {
+    let at = pos
+    for e in es {
+        if e.ymin != y || e.ymin != e.ymax { continue }
+        let a = e.xmin
+        if at != -1 && at < a { continue }
+        if at > a { a = at; if e.xmax < a { continue } }
+        hline(mut d, p, m, a, y, e.xmax)
+        at = e.xmax + 1
+    }
+    at
+}
+
+fn polygon(mut d: [u8], p: Pen, m: view Inside, es: [Edge]) {
+    let lo = p.h - 1; let hi: i32 = 0
+    let tall: Vec<Edge> = Vec.with_capacity<Edge>(es.len())
+    for e in es {
+        lo = std.num.min<i32>(lo, e.ymin); hi = std.num.max<i32>(hi, e.ymax)
+        if e.ymin == e.ymax { if !p.blend { hline(mut d, p, m, e.xmin, e.ymin, e.xmax) } } else { tall.push(e) }
+    }
+    lo = std.num.max<i32>(lo, 0); hi = std.num.min<i32>(hi, p.h)
+    let xx: Vec<f32> = Vec.with_capacity<f32>(tall.len() * 2)
+    let now: Vec<Edge> = Vec.with_capacity<Edge>(tall.len())
+    let y = lo
+    while y <= hi {
+        // Rows up to the next corner cross the same edges, so there is nothing to look up.
+        if !p.blend {
+            let next = hi; now.truncate(0); let corner = false
+            for e in tall {
+                if y == e.ymin || y == e.ymax { corner = true; break }
+                if y < e.ymin { next = std.num.min<i32>(next, e.ymin) } else if y < e.ymax { next = std.num.min<i32>(next, e.ymax); now.push(e) }
+            }
+            if !corner && next > y {
+                if now.len() == 2 {
+                    let a = now[0]; let b = now[1]
+                    while y < next {
+                        let u = at_row(a, y); let v = at_row(b, y)
+                        if u > v { hline(mut d, p, m, round_away(v.to_f64()), y, round_toward(u.to_f64())) } else { hline(mut d, p, m, round_away(u.to_f64()), y, round_toward(v.to_f64())) }
+                        y += 1
+                    }
+                } else {
+                    while y < next {
+                        xx.truncate(0)
+                        for e in now { xx.push(at_row(e, y)) }
+                        for i in 1..xx.len() { let v = xx[i]; let j = i; while j > 0 && xx[j - 1] > v { xx[j] = xx[j - 1]; j -= 1 }; xx[j] = v }
+                        let i: u64 = 1
+                        while i < xx.len() { hline(mut d, p, m, round_away(xx[i - 1].to_f64()), y, round_toward(xx[i].to_f64())); i += 2 }
+                        y += 1
+                    }
+                }
+                continue
+            }
+        }
+        xx.truncate(0)
+        for i in 0..tall.len() {
+            let c = tall[i]
+            if y < c.ymin || y > c.ymax { continue }
+            let x = at_row(c, y)
+            if y == c.ymax && y < hi { xx.push(x); xx.push(x); continue }
+            if (y == c.ymin || y == c.ymax) && c.dx != 0.0f32 {
+                // Two edges that meet here in a corner: reach towards where they are on the next row.
+                for k in 0..i {
+                    let o = tall[k]
+                    if (y != o.ymin && y != o.ymax) || o.dx == 0.0f32 || round32(x) != round32(at_row(o, y)) { continue }
+                    let off: i32 = if y == c.ymax { -1 } else { 1 }
+                    let n1 = at_row(c, y + off)
+                    if y + off >= o.ymin && y + off <= o.ymax {
+                        let n2 = at_row(o, y + off)
+                        if x > n1 + 1.0f32 && x > n2 + 1.0f32 { x = round32(std.f32.max(n1, n2)) + 1.0f32 }
+                        else if x < n1 - 1.0f32 && x < n2 - 1.0f32 { x = round32(std.f32.min(n1, n2)) - 1.0f32 }
+                        break
+                    }
+                }
+            }
+            xx.push(x)
+        }
+        for i in 1..xx.len() { let v = xx[i]; let j = i; while j > 0 && xx[j - 1] > v { xx[j] = xx[j - 1]; j -= 1 }; xx[j] = v }
+        let i: u64 = 1
+        if p.blend {
+            let pos: i32 = if xx.len() == 0 { -1 } else { 0 }
+            while i < xx.len() {
+                let end = round_toward(xx[i].to_f64()); let a = round_away(xx[i - 1].to_f64()); i += 2
+                if end < pos { continue }
+                pos = flats(mut d, p, m, es, y, pos)
+                if end < pos { continue }
+                if pos > a { a = pos; if end < a { continue } }
+                hline(mut d, p, m, a, y, end)
+                pos = end + 1
+            }
+            let _ = flats(mut d, p, m, es, y, pos)
+        } else {
+            while i < xx.len() { hline(mut d, p, m, round_away(xx[i - 1].to_f64()), y, round_toward(xx[i].to_f64())); i += 2 }
+        }
+        y += 1
+    }
+}
+
+fn wide_line(mut d: [u8], p: Pen, m: view Inside, x0: i32, y0: i32, x1: i32, y1: i32, width: i32) {
+    let dx = (x1 - x0).to_f64(); let dy = (y1 - y0).to_f64()
+    if x0 == x1 && y0 == y1 { point(mut d, p, m, x0, y0); return }
+    let big = (dx * dx + dy * dy).sqrt(); let small = (width - 1).to_f64() / 2.0
+    let rmax = round_away(small).to_f64() / big; let rmin = round_toward(small).to_f64() / big
+    let ax = round_toward(rmin * dy); let bx = round_toward(rmax * dy); let ay = round_toward(rmin * dx); let by = round_toward(rmax * dx)
+    let v = [(x0 - ax, y0 + by), (x1 - ax, y1 + by), (x1 + bx, y1 - ay), (x0 + bx, y0 - ay)]
+    let es = [edge(v[0].0, v[0].1, v[1].0, v[1].1), edge(v[1].0, v[1].1, v[2].0, v[2].1), edge(v[2].0, v[2].1, v[3].0, v[3].1), edge(v[3].0, v[3].1, v[0].0, v[0].1)]
+    polygon(mut d, p, m, es)
+}
+
+/// One quarter of an ellipse, one point at a time, on a grid of half pixels.
+struct Quarter { cx: i64, cy: i64, ex: i64, ey: i64, a2: i64, b2: i64, done: bool }
+fn quarter(a: i64, b: i64) -> Quarter {
+    if a < 0 || b < 0 { return Quarter { cx: 0, cy: 0, ex: 0, ey: 0, a2: 0, b2: 0, done: true } }
+    Quarter { cx: a, cy: b % 2, ex: a % 2, ey: b, a2: a * a, b2: b * b, done: false }
+}
+fn off_curve(q: view Quarter, x: i64, y: i64) -> i64 { (q.a2 * y * y + q.b2 * x * x - q.a2 * q.b2).abs() }
+fn advance(mut q: Quarter) -> Option<(i64, i64)> {
+    if q.done { return .None }
+    let r = (q.cx, q.cy)
+    if q.cx == q.ex && q.cy == q.ey { q.done = true; return .Some(r) }
+    let nx = q.cx; let ny = q.cy + 2; let best = off_curve(q, nx, ny)
+    if nx > 1 {
+        let t = off_curve(q, q.cx - 2, q.cy + 2)
+        if best > t { nx = q.cx - 2; ny = q.cy + 2; best = t }
+        t = off_curve(q, q.cx - 2, q.cy)
+        if best > t { nx = q.cx - 2; ny = q.cy }
+    }
+    q.cx = nx; q.cy = ny
+    .Some(r)
+}
+
+fn half(at: i32, v: i64, size: i64) -> i32 { at + ((v + size) / 2).to_i32() }
+
+/// Part of an ellipse, cut out by straight lines, as Pillow cuts arcs, chords and slices. `at`: a tree of 9 numbers a node.
+/// Kind 0 keeps what both branches keep, 1 what either keeps, 2 the side of a line where a * x + b * y + c isn't negative.
+fn number(at: [i32], i: u64) -> f64 { f64.from_bits(at[i].to_u32().to_u64() | (at[i + 1].to_u32().to_u64() << 32)) }
+fn nearest(v: f64) -> i64 { let far = v.abs(); let down = far.floor(); let n = down.to_i64() + (if far - down >= 0.5 { 1 } else { 0 }); if v < 0.0 { -n } else { n } }
+/// The same, cut to 32 bits as in Pillow: where a line runs almost level, that decides what it keeps.
+fn cut32(v: f64) -> i64 { ((nearest(v) + 2147483648) & 4294967295) - 2147483648 }
+
+/// Where stretches start (kind 1) and stop (kind -1), from left to right. Four lines can't leave more than four stretches.
+@derive(Copy)
+struct Ends { n: u64, x: [i64; 8], kind: [i32; 8] }
+@inline(always)
+fn add(mut e: Ends, x: i64, kind: i32) { if e.n < 8 { e.x[e.n] = x; e.kind[e.n] = kind; e.n += 1 } }
+
+/// The stretches of x0..x1 on row y that branch `n` keeps.
+fn kept(at: [i32], n: u64, x0: i64, y: i64, x1: i64) -> Ends {
+    let k = n * 9; let out = Ends { n: 0, x: [0i64; 8], kind: [0i32; 8] }
+    if at.len() < k + 9 { add(mut out, x0, 1); add(mut out, x1, -1); return out }
+    if at[k] == 2 {
+        let a = number(at, k + 3); let by = number(at, k + 5) * y.to_f64(); let c = number(at, k + 7); let l = x0; let r = x1
+        if a.abs() < 0.000000001 { if by + c < -0.000000001 { return out } }
+        else {
+            let cross = -(by + c) / a
+            if a * l.to_f64() + by + c < 0.000000001 { l = cut32(if cross > l.to_f64() { cross } else { l.to_f64() }) }
+            if a * r.to_f64() + by + c < 0.000000001 { r = cut32(if cross < r.to_f64() { cross } else { r.to_f64() }) }
+        }
+        if l <= r { add(mut out, l, 1); add(mut out, r, -1) }
+        return out
+    }
+    let both = at[k] == 0
+    let p = kept(at, at[k + 1].to_u64(), x0, y, x1); let q = kept(at, at[k + 2].to_u64(), x0, y, x1)
+    let i: u64 = 0; let j: u64 = 0; let k1: i32 = 0; let k2: i32 = 0; let last: i32 = 0
+    while i < p.n || j < q.n {
+        let first = j >= q.n || (i < p.n && (p.x[i] < q.x[j] || (p.x[i] == q.x[j] && p.kind[i] > q.kind[j])))
+        let x = if first { p.x[i] } else { q.x[j] }; let kind = if first { p.kind[i] } else { q.kind[j] }
+        if first { k1 += kind; i += 1 } else { k2 += kind; j += 1 }
+        let keep = if both { if kind == 1 { last != 1 && k1 > 0 && k2 > 0 } else { last == 1 && (k1 == 0 || k2 == 0) } } else { if kind == 1 { last != 1 } else { k1 == 0 && k2 == 0 } }
+        if keep { add(mut out, x, kind); last = kind }
+    }
+    out
+}
+
+fn cut(mut d: [u8], p: Pen, m: view Inside, x0: i32, y0: i32, a: i64, b: i64, at: [i32], l: i64, y: i64, r: i64) {
+    let e = kept(at, 0, l, y, r); let i: u64 = 0
+    while i + 1 < e.n { hline(mut d, p, m, half(x0, e.x[i], a), half(y0, y, b), half(x0, e.x[i + 1], a)); i += 2 }
+}
+
+fn ellipse(mut d: [u8], p: Pen, m: view Inside, x0: i32, y0: i32, x1: i32, y1: i32, width: i32, fill: bool, at: [i32]) {
+    let a = (x1 - x0).to_i64(); let b = (y1 - y0).to_i64()
+    if a < 0 || b < 0 || a > 30000 || b > 30000 { return }
+    let w: i64 = if fill { a + b } else { width.to_i64() }
+    if w < 1 { return }
+    let outer = quarter(a, b)
+    let .Some(first) = advance(mut outer) else { return }
+    let pr = first.0; let py = first.1
+    let inner = quarter(a - 2 * (w - 1), b - 2 * (w - 1))
+    let left = a % 2; let pl = left; let more = true
+    while more {
+        let y = py; let l = pl; let r = pr
+        let go = true
+        while go { match advance(mut outer) { .Some(c) => { if c.1 > y { pr = c.0; py = c.1; go = false } }, .None => { more = false; go = false } } }
+        go = true
+        while go { match advance(mut inner) { .Some(c) => { if c.1 <= y { l = c.0 } else { pl = c.0; go = false } }, .None => { pl = left; go = false } } }
+        let ll = if l == 0 { 2i64 } else { l }
+        if at.len() > 0 {
+            cut(mut d, p, m, x0, y0, a, b, at, -r, -y, -l)
+            if l > 0 || l < r { cut(mut d, p, m, x0, y0, a, b, at, ll, -y, r) }
+            if y > 0 {
+                cut(mut d, p, m, x0, y0, a, b, at, -r, y, -l)
+                if l > 0 || l < r { cut(mut d, p, m, x0, y0, a, b, at, ll, y, r) }
+            }
+            continue
+        }
+        hline(mut d, p, m, half(x0, -r, a), half(y0, -y, b), half(x0, -l, a))
+        if l > 0 || l < r { hline(mut d, p, m, half(x0, ll, a), half(y0, -y, b), half(x0, r, a)) }
+        if y > 0 {
+            hline(mut d, p, m, half(x0, -r, a), half(y0, y, b), half(x0, -l, a))
+            if l > 0 || l < r { hline(mut d, p, m, half(x0, ll, a), half(y0, y, b), half(x0, r, a)) }
+        }
+    }
+}
+
+fn outline(mut d: [u8], p: Pen, m: view Inside, xy: [i32], n: u64, width: i32) {
+    for i in 0..n {
+        let j = (i + 1) % n
+        if width == 1 { line(mut d, p, m, xy[i * 2], xy[i * 2 + 1], xy[j * 2], xy[j * 2 + 1]) }
+        else { wide_line(mut d, p, m, xy[i * 2], xy[i * 2 + 1], xy[j * 2], xy[j * 2 + 1], width) }
+    }
+}
+fn filled(mut d: [u8], p: Pen, m: view Inside, xy: [i32], n: u64) {
+    let same = xy[0] == xy[n * 2 - 2] && xy[1] == xy[n * 2 - 1]
+    let es: Vec<Edge> = Vec.with_capacity<Edge>(n)
+    for i in 0..n - 1 {
+        let x0 = xy[i * 2]; let y0 = xy[i * 2 + 1]; let x1 = xy[i * 2 + 2]; let y1 = xy[i * 2 + 3]
+        if y0 == y1 && i != 0 && y0 == xy[i * 2 - 1] {
+            let k = es.len() - 1; let q = xy[i * 2 - 2]
+            if x1 > x0 && x0 > q { es[k].xmax = x1; continue }
+            if x1 < x0 && x0 < q { es[k].xmin = x1; continue }
+        }
+        es.push(edge(x0, y0, x1, y1))
+    }
+    if !same { es.push(edge(xy[n * 2 - 2], xy[n * 2 - 1], xy[0], xy[1])) }
+    polygon(mut d, p, m, es.view_of())
+}
+/// The stretches a filled polygon covers, row by row, sorted and joined.
+fn shape(pen: Pen, xy: [i32], n: u64) -> Option<Inside> {
+    let p = pen; p.list = true; p.blend = false
+    let rows: u64 = 4
+    for i in 0..n {
+        let j = (i + 1) % n; let a = xy[i * 2 + 1]; let b = xy[j * 2 + 1]
+        let lo = std.num.max<i32>(std.num.min<i32>(a, b), 0); let hi = std.num.min<i32>(std.num.max<i32>(a, b), p.h)
+        rows += 3; if hi >= lo { rows += (hi - lo).to_u64() }
+    }
+    let list: Vec<u8> = Vec.filled(16 + rows * 16, 0u8)
+    filled(mut list.view_of_mut(), p, nowhere(), xy, n)
+    let count = std.bytes.load_u64_le(list.view_of(), 0)
+    if count > rows { return .None }
+    let l = list.view_of(); let top = p.h; let end: i32 = 0
+    for i in 0..count { let y = std.bytes.load_u32_le(l, 16 + i * 16).to_i32(); top = std.num.min<i32>(top, y); end = std.num.max<i32>(end, y + 1) }
+    let out = Inside { top: top, start: Vec.with_capacity<u32>(0), spans: Vec.with_capacity<(i32, i32)>(count) }
+    if count == 0 { return .Some(out) }
+    let h = (end - top).to_u64(); let first: Vec<u32> = Vec.filled(h + 1, 0u32); let put: Vec<u32> = Vec.filled(h + 1, 0u32); let by: Vec<u32> = Vec.filled(count, 0u32)
+    for i in 0..count { first[(std.bytes.load_u32_le(l, 16 + i * 16).to_i32() - top).to_u64() + 1] += 1u32 }
+    for y in 0..h { first[y + 1] += first[y]; put[y] = first[y] }
+    for i in 0..count { let y = (std.bytes.load_u32_le(l, 16 + i * 16).to_i32() - top).to_u64(); by[put[y].to_u64()] = i.to_u32(); put[y] += 1u32 }
+    out.start.push(0u32)
+    for y in 0..h {
+        let a = first[y].to_u64(); let b = first[y + 1].to_u64(); let from = out.spans.len()
+        for i in a..b {
+            let at = 16 + by[i].to_u64() * 16; let v = (std.bytes.load_u32_le(l, at + 4).to_i32(), std.bytes.load_u32_le(l, at + 8).to_i32())
+            out.spans.push(v)
+            let j = out.spans.len() - 1
+            while j > from && out.spans[j - 1].0 > v.0 { out.spans[j] = out.spans[j - 1]; j -= 1 }
+            out.spans[j] = v
+        }
+        // Join what touches or overlaps, so that nothing is painted twice.
+        let k = from
+        for i in from..out.spans.len() {
+            let v = out.spans[i]
+            if k > from && v.0 <= out.spans[k - 1].1 + 1 { if v.1 > out.spans[k - 1].1 { out.spans[k - 1].1 = v.1 } } else { out.spans[k] = v; k += 1 }
+        }
+        out.spans.truncate(k)
+        out.start.push(k.to_u32())
+    }
+    .Some(out)
+}
+
+/// `op`: 0 points, 1 joined lines, 2 filled box, 3 box outline, 4 filled polygon, 5 polygon outline, 6 filled ellipse, 7 ellipse outline.
+/// 8 polygon outline that stays inside it, 9 part of an ellipse outline (`xy` goes on with the tree for `kept`). `clip` is an inclusive box, or empty for the whole image. `skew`: address of the pixels modulo 32.
+@export("bp_draw")
+pub fn bp_draw(mut d: [u8], w: i32, h: i32, bpp: u64, op: i32, ink: u32, blend: bool, width: i32, xy: [i32], clip: [i32], skew: u64) -> i32 {
+    if w <= 0 || h <= 0 || (bpp != 1 && bpp != 4) || d.len() != w.to_u64() * h.to_u64() * bpp { return -1 }
+    let points = if op == 9 { std.num.min<u64>(xy.len(), 4) } else { xy.len() }
+    for v in xy[0..points] { if v < -1000000 || v > 1000000 { return -2 } }
+    let p = Pen { w, h, bpp, ink, blend: blend && bpp == 4, x0: 0, y0: 0, x1: w - 1, y1: h - 1, skew: skew % 32, only: false, list: false }
+    let m = nowhere()
+    if clip.len() == 4 {
+        p.x0 = std.num.max<i32>(0, clip[0]); p.y0 = std.num.max<i32>(0, clip[1]); p.x1 = std.num.min<i32>(w - 1, clip[2]); p.y1 = std.num.min<i32>(h - 1, clip[3])
+    }
+    let n = xy.len() / 2
+    if n == 0 { return 1 }
+    if op == 0 { for i in 0..n { point(mut d, p, m, xy[i * 2], xy[i * 2 + 1]) }; return 1 }
+    if op == 1 {
+        for i in 1..n {
+            if width <= 1 { line(mut d, p, m, xy[i * 2 - 2], xy[i * 2 - 1], xy[i * 2], xy[i * 2 + 1]) }
+            else { wide_line(mut d, p, m, xy[i * 2 - 2], xy[i * 2 - 1], xy[i * 2], xy[i * 2 + 1], width) }
+        }
+        if width <= 1 { point(mut d, p, m, xy[n * 2 - 2], xy[n * 2 - 1]) }
+        return 1
+    }
+    if op == 5 { outline(mut d, p, m, xy, n, width); return 1 }
+    if op == 4 { filled(mut d, p, m, xy, n); return 1 }
+    if op == 8 {
+        let .Some(inside) = shape(p, xy, n) else { return 0 }
+        p.only = true
+        outline(mut d, p, inside, xy, n, width)
+        return 1
+    }
+    if n < 2 { return -1 }
+    let x0 = xy[0]; let y0 = xy[1]; let x1 = xy[2]; let y1 = xy[3]
+    if op == 6 || op == 7 { ellipse(mut d, p, m, x0, y0, x1, y1, width, op == 6, xy[0..0]); return 1 }
+    if op == 9 { if (xy.len() - 4) % 9 != 0 { return -1 }; ellipse(mut d, p, m, x0, y0, x1, y1, width, false, xy[4..xy.len()]); return 1 }
+    if y0 > y1 { let t = y0; y0 = y1; y1 = t }
+    if op == 2 { let y = std.num.max<i32>(y0, 0); while y <= std.num.min<i32>(y1, h) { hline(mut d, p, m, x0, y, x1); y += 1 }; return 1 }
+    if op == 3 && width >= 1 && !p.blend && x0 + width * 2 <= x1 && y0 + width * 2 <= y1 {
+        for i in 0..width { hline(mut d, p, m, x0, y0 + i, x1); hline(mut d, p, m, x0, y1 - i, x1) }
+        if upright(mut d, p, x0, x0 + width - 1, y0 + width, y1 - width) && upright(mut d, p, x1 - width + 1, x1, y0 + width, y1 - width) { return 1 }
+        for y in std.num.max<i32>(y0 + width, p.y0)..std.num.min<i32>(y1 - width, p.y1) + 1 { hline(mut d, p, m, x0, y, x0 + width - 1); hline(mut d, p, m, x1 - width + 1, y, x1) }
+        return 1
+    }
+    if op == 3 {
+        for i in 0..std.num.max<i32>(width, 1) {
+            hline(mut d, p, m, x0, y0 + i, x1); hline(mut d, p, m, x0, y1 - i, x1)
+            line(mut d, p, m, x1 - i, y0 + width, x1 - i, y1 - width + 1); line(mut d, p, m, x0 + i, y0 + width, x0 + i, y1 - width + 1)
+        }
+        return 1
+    }
+    -1
+}

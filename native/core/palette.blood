@@ -1,0 +1,289 @@
+/// Reducing an image to a palette, as Pillow does it: median cut for solid colors (Quant.c), fast octree where there is alpha (QuantOctree.c).
+namespace bpil
+
+/// Distinct 32-bit colors, numbered in the order they appear.
+/// A slot holds the color above its number plus one, or 0.
+struct Seen { slots: Vec<u64>, colors: Vec<u32>, counts: Vec<u32>, mask: u64 }
+
+@inline(always) @overflow(wrap)
+fn spot(c: u32, mask: u64) -> u64 { let h = c * 0x9e3779b1u32; (h ^ (h >> 15)).to_u64() & mask }
+
+@inline(always) @overflow(wrap)
+fn number_of(mut t: Seen, c: u32) -> u32 {
+    let i = spot(c, t.mask); let want = c.to_u64()
+    loop {
+        let v = t.slots[i]
+        if v == 0 { break }
+        if v >> 32 == want { return (v & 0xffffffff).to_u32() - 1 }
+        i = (i + 1) & t.mask
+    }
+    add_color(mut t, c, i)
+}
+@inline(never)
+fn add_color(mut t: Seen, c: u32, i: u64) -> u32 {
+    let n = t.colors.len().to_u32()
+    t.colors.push(c); t.counts.push(0u32); t.slots[i] = (c.to_u64() << 32) | (n.to_u64() + 1)
+    if t.colors.len() * 2 > t.mask {
+        let size = (t.mask + 1) * 4; let mask = size - 1
+        let bigger: Vec<u64> = Vec.filled(size, 0u64)
+        for k in 0..t.colors.len() { let j = spot(t.colors[k], mask); while bigger[j] != 0 { j = (j + 1) & mask }; bigger[j] = (t.colors[k].to_u64() << 32) | (k + 1) }
+        t.slots = move bigger; t.mask = mask
+    }
+    n
+}
+
+fn seen() -> Seen { Seen { slots: Vec.filled(4096, 0u64), colors: [], counts: [], mask: 4095 } }
+
+@inline(always)
+fn part(c: u32, axis: u32) -> u32 { (c >> (axis * 8)) & 255 }
+@inline(always)
+fn gap(a: u32, b: u32) -> u32 {
+    let r = part(a, 0).to_i32() - part(b, 0).to_i32(); let g = part(a, 1).to_i32() - part(b, 1).to_i32(); let l = part(a, 2).to_i32() - part(b, 2).to_i32()
+    (r * r + g * g + l * l).to_u32()
+}
+
+/// A box of colors: entries `lo..hi` of each of the three sorted lists.
+@derive(Copy)
+struct Cut { lo: u64, hi: u64, pixels: i64, left: u64, right: u64 }
+
+/// RGB in four bytes to at most `most` colors. Fills `d` with palette numbers and answers with the palette.
+fn median_cut(s: [u8], mut d: [u8], most: u64) -> Vec<u32> {
+    let n = d.len(); let all = seen(); let ids: Vec<u32> = Vec.with_capacity<u32>(n)
+    let was: u32 = 0; let id: u32 = 0; let have = false
+    for i in 0..n {
+        let c = std.bytes.load_u32_le(s, i * 4) & 0xffffff
+        if !have || c != was { id = number_of(mut all, c); was = c; have = true }
+        all.counts[id.to_u64()] = all.counts[id.to_u64()] + 1; ids.push(id)
+    }
+    // Pillow keeps at most 65536 distinct colors, dropping low bits until they fit.
+    let shift: u32 = 0; let few = seen(); let to_few: Vec<u32> = []
+    loop {
+        few = seen(); to_few = Vec.with_capacity<u32>(all.colors.len())
+        let keep = (255u32 >> shift) * 0x010101u32
+        for k in 0..all.colors.len() {
+            let j = number_of(mut few, (all.colors[k] >> shift) & keep)
+            few.counts[j.to_u64()] = few.counts[j.to_u64()] + all.counts[k]; to_few.push(j)
+            if few.colors.len() > 65536 { break }
+        }
+        if few.colors.len() <= 65536 { break }
+        shift += 1
+    }
+    let m = few.colors.len()
+    let lists: [Vec<u32>; 3] = [by_axis(few.colors.view_of(), 0), by_axis(few.colors.view_of(), 1), by_axis(few.colors.view_of(), 2)]
+    let boxes: Vec<Cut> = [Cut { lo: 0, hi: m, pixels: n.to_i64(), left: 0, right: 0 }]
+    // The fullest box is cut first. The heap is Pillow's own, so ties fall the same way.
+    let heap: Vec<u64> = [0u64, 0u64]; let right: Vec<bool> = Vec.filled(m, false); let spare: Vec<u32> = Vec.filled(m, 0u32)
+    let left_to_cut = most
+    while left_to_cut > 1 {
+        left_to_cut -= 1
+        let at: u64 = 0; let b = boxes[0]
+        loop {
+            if heap.len() < 2 { left_to_cut = 0; break }
+            at = heap_pop(mut heap, boxes.view_of()); b = boxes[at]
+            let one = true
+            for a in 0u32..3 { if span(lists[a.to_u64()].view_of(), few.colors.view_of(), b, a) != 0u32 { one = false } }
+            if !one { break }
+        }
+        if left_to_cut == 0 { break }
+        let f0 = span(lists[0].view_of(), few.colors.view_of(), b, 0) * 77; let f1 = span(lists[1].view_of(), few.colors.view_of(), b, 1) * 150; let f2 = span(lists[2].view_of(), few.colors.view_of(), b, 2) * 29
+        let axis: u32 = 0; let best = f0
+        if best < f1 { best = f1; axis = 1 }
+        if best < f2 { axis = 2 }
+        let la = lists[axis.to_u64()].view_of()
+        // Walk down the sorted list to the middle pixel, then to the end of that color value.
+        let i = b.lo; let count: i64 = 0
+        while i < b.hi { count += few.counts[la[i].to_u64()].to_i64(); i += 1; if count * 2 > b.pixels { break } }
+        while i < b.hi && part(few.colors[la[i].to_u64()], axis) == part(few.colors[la[i - 1].to_u64()], axis) { count += few.counts[la[i].to_u64()].to_i64(); i += 1 }
+        if i == b.hi {
+            let v = part(few.colors[la[b.hi - 1].to_u64()], axis)
+            while i > b.lo && part(few.colors[la[i - 1].to_u64()], axis) == v { i -= 1; count -= few.counts[la[i].to_u64()].to_i64() }
+        }
+        for k in b.lo..b.hi { right[la[k].to_u64()] = k >= i }
+        for a in 0u64..3 { split(mut lists[a], b.lo, b.hi, right.view_of(), mut spare) }
+        let l = boxes.len()
+        boxes.push(Cut { lo: b.lo, hi: i, pixels: count, left: 0, right: 0 }); boxes.push(Cut { lo: i, hi: b.hi, pixels: b.pixels - count, left: 0, right: 0 })
+        boxes[at] = Cut { lo: b.lo, hi: b.hi, pixels: b.pixels, left: l, right: l + 1 }
+        heap_push(mut heap, boxes.view_of(), l); heap_push(mut heap, boxes.view_of(), l + 1)
+    }
+    // Boxes are numbered left to right; each becomes the average of its pixels.
+    let box_no: Vec<u32> = Vec.filled(m, 0u32); let boxes_seen: u64 = 0; let stack: Vec<u64> = [0u64]
+    while stack.len() > 0 {
+        let at = stack.pop() ?? 0u64; let b = boxes[at]
+        if b.left != 0 { stack.push(b.right); stack.push(b.left); continue }
+        for k in b.lo..b.hi { box_no[lists[0][k].to_u64()] = boxes_seen.to_u32() }
+        if b.hi > b.lo { boxes_seen += 1 }
+    }
+    let sums: Vec<u64> = Vec.filled(boxes_seen * 4, 0u64)
+    for k in 0..all.colors.len() {
+        let q = box_no[to_few[k].to_u64()].to_u64() * 4; let c = all.counts[k].to_u64()
+        for a in 0u32..3 { sums[q + a.to_u64()] = sums[q + a.to_u64()] + part(all.colors[k], a).to_u64() * c }
+        sums[q + 3] = sums[q + 3] + c
+    }
+    let pal: Vec<u32> = []
+    for q in 0..boxes_seen {
+        let c: u32 = 0
+        for a in 0u32..3 { c |= (0.5 + sums[q * 4 + a.to_u64()].to_f64() / sums[q * 4 + 3].to_f64()).to_u32() << (a * 8) }
+        pal.push(c)
+    }
+    // Each color goes to the nearest entry. Entries are tried from the box's own outwards, in Pillow's order, so ties fall the same way.
+    // For each box: the entries in that order, their distances from the box's own, and their colors as 16-bit pairs (red, green) and (blue, 0), in eights.
+    let eights = (boxes_seen + 7) / 8; let wide = eights * 8
+    let near: Vec<u32> = Vec.filled(boxes_seen * wide, 0u32); let apart: Vec<u32> = Vec.filled(boxes_seen * wide, 0xffffffffu32); let rg: Vec<i32> = Vec.filled(boxes_seen * wide, 0); let blue: Vec<i32> = Vec.filled(boxes_seen * wide, 0)
+    let row: Vec<u64> = Vec.filled(boxes_seen, 0u64)
+    for q in 0..boxes_seen {
+        for j in 0..boxes_seen { row[j] = (gap(pal[q], pal[j]).to_u64() << 32) | j }
+        row.sort()
+        for j in 0..wide {
+            let to = q * wide + j; let e = row[std.num.min<u64>(j, boxes_seen - 1)]; let c = pal[e & 0xffffffff]
+            near[to] = (e & 0xffffffff).to_u32(); if j < boxes_seen { apart[to] = (e >> 32).to_u32() }
+            rg[to] = (part(c, 0) | (part(c, 1) << 16)).to_i32(); blue[to] = part(c, 2).to_i32()
+        }
+    }
+    let to_pal: Vec<u8> = Vec.with_capacity_u8(all.colors.len())
+    for k in 0..all.colors.len() {
+        let c = all.colors[k]; let own = box_no[to_few[k].to_u64()].to_u64(); let at = own * wide
+        to_pal.push(near[at + closest(c, gap(pal[own], c) * 4, apart[at..at + wide], rg[at..at + wide], blue[at..at + wide])].to_u8())
+    }
+    for i in 0..n { d[i] = to_pal[ids[i].to_u64()] }
+    pal
+}
+
+/// Which entry of a row is closest to color `c`, the first of equals. Entries further than `far` from the row's own can't be.
+@overflow(wrap)
+fn closest(c: u32, far: u32, apart: [u32], rg: [i32], blue: [i32]) -> u64 {
+    let x = i_s(std.simd.i32x8.splat((part(c, 0) | (part(c, 1) << 16)).to_i32())); let y = i_s(std.simd.i32x8.splat(part(c, 2).to_i32()))
+    // Distance and place in one number, so that the smallest is the first of the closest.
+    let place = std.simd.i32x8.from_array([0, 1, 2, 3, 4, 5, 6, 7]); let best = std.simd.i32x8.splat(2147483647); let j: u64 = 0
+    while j + 8 <= apart.len() && apart[j] <= far {
+        let u = i_s(std.simd.i32x8.load_slice(rg, j)) - x; let v = i_s(std.simd.i32x8.load_slice(blue, j)) - y
+        best = std.simd.i32x8.min(best, ((std.simd.i16x16.madd(u, u) + std.simd.i16x16.madd(v, v)) << 8) + place); place = place + std.simd.i32x8.splat(8); j += 8
+    }
+    let t = best.to_array(); let m = t[0]
+    for k in 1..8 { if t[k] < m { m = t[k] } }
+    (m & 255).to_u64()
+}
+/// Numbers of the colors, largest value on this axis first.
+fn by_axis(colors: [u32], axis: u32) -> Vec<u32> {
+    let start: [u64; 257] = [0u64; 257]
+    for c in colors { let v = (255 - part(c, axis)).to_u64(); start[v + 1] = start[v + 1] + 1 }
+    for v in 0u64..256 { start[v + 1] = start[v + 1] + start[v] }
+    let out: Vec<u32> = Vec.filled(colors.len(), 0u32)
+    for k in 0..colors.len() { let v = (255 - part(colors[k], axis)).to_u64(); out[start[v]] = k.to_u32(); start[v] = start[v] + 1 }
+    out
+}
+fn span(list: [u32], colors: [u32], b: Cut, axis: u32) -> u32 { if b.hi == b.lo { return 0 }; part(colors[list[b.lo].to_u64()], axis) - part(colors[list[b.hi - 1].to_u64()], axis) }
+fn split(mut list: Vec<u32>, lo: u64, hi: u64, right: [bool], mut spare: Vec<u32>) {
+    let o = lo; let r: u64 = 0
+    for k in lo..hi { let v = list[k]; if right[v.to_u64()] { spare[r] = v; r += 1 } else { list[o] = v; o += 1 } }
+    for k in 0..r { list[o + k] = spare[k] }
+}
+fn heap_push(mut h: Vec<u64>, boxes: [Cut], v: u64) {
+    h.push(v); let k = h.len() - 1
+    while k != 1 && boxes[v].pixels > boxes[h[k / 2]].pixels { h[k] = h[k / 2]; k /= 2 }
+    h[k] = v
+}
+fn heap_pop(mut h: Vec<u64>, boxes: [Cut]) -> u64 {
+    let r = h[1]; let v = h.pop() ?? 0u64; let n = h.len() - 1
+    if n == 0 { return r }
+    let k: u64 = 1
+    while k * 2 <= n {
+        let l = k * 2
+        if l < n && boxes[h[l]].pixels < boxes[h[l + 1]].pixels { l += 1 }
+        if boxes[v].pixels > boxes[h[l]].pixels { break }
+        h[k] = h[l]; k = l
+    }
+    h[k] = v
+    r
+}
+
+// ---- with alpha ----
+
+@derive(Copy)
+struct Bucket { n: i64, r: i64, g: i64, b: i64, a: i64 }
+
+/// The average as Pillow works it out, in 32-bit floats, rounded down.
+fn mean(b: Bucket) -> u32 {
+    if b.n == 0 { return 0 }
+    let n = b.n.to_f32()
+    share(b.r, n) | (share(b.g, n) << 8) | (share(b.b, n) << 16) | (share(b.a, n) << 24)
+}
+fn share(v: i64, n: f32) -> u32 { std.num.min<i64>(255, std.num.max<i64>(0, (v.to_f32() / n).to_i64())).to_u32() }
+/// Which of 8x16x8x8 (fine) or 4x4x4x4 buckets a color falls in.
+@inline(always)
+fn fine(c: u32) -> u64 { (((c & 255) >> 5 << 10) | (((c >> 8) & 255) >> 4 << 6) | (((c >> 16) & 255) >> 5 << 3) | (c >> 29)).to_u64() }
+@inline(always)
+fn fines(v: simd<u32, 8>) -> simd<u32, 8> { ((v & std.simd.u32x8.splat(0xe0u32)) << 5) | ((v >> 6) & std.simd.u32x8.splat(0x3c0u32)) | ((v >> 18) & std.simd.u32x8.splat(0x38u32)) | (v >> 29) }
+@inline(always)
+fn coarse(c: u32) -> u64 { (((c & 255) >> 6 << 6) | (((c >> 8) & 255) >> 6 << 4) | (((c >> 16) & 255) >> 6 << 2) | (c >> 30)).to_u64() }
+/// The coarse bucket that holds fine bucket `i`.
+fn above(i: u64) -> u64 { ((i >> 11) << 6) | (((i >> 8) & 3) << 4) | (((i >> 4) & 3) << 2) | ((i >> 1) & 3) }
+
+fn fullest_first(b: [Bucket]) -> Vec<Bucket> {
+    let keys: Vec<u64> = Vec.with_capacity<u64>(b.len())
+    for i in 0..b.len() { keys.push(((0xffffffffu64 - b[i].n.to_u64()) << 32) | i) }
+    keys.sort()
+    let out: Vec<Bucket> = Vec.with_capacity<Bucket>(b.len())
+    for k in keys { out.push(b[k & 0xffffffff]) }
+    out
+}
+fn in_use(b: [Bucket]) -> u64 { let n: u64 = 0; for x in b { if x.n > 0 { n += 1 } }; n }
+fn take_away(mut from: Vec<Bucket>, what: [Bucket]) {
+    for x in what { if x.n != 0 { let at = coarse(mean(x)); let f = from[at]; from[at] = Bucket { n: f.n - x.n, r: f.r - x.r, g: f.g - x.g, b: f.b - x.b, a: f.a - x.a } } }
+}
+
+/// RGBA to exactly `most` palette entries, some of them possibly unused.
+fn octree(s: [u8], mut d: [u8], most: u64) -> Vec<u32> {
+    let none = Bucket { n: 0, r: 0, g: 0, b: 0, a: 0 }
+    let f: Vec<Bucket> = Vec.filled(8192, none); let c: Vec<Bucket> = Vec.filled(256, none)
+    // Sums of eight 32-bit numbers a bucket, in two tables taken by turns, since neighbors often share a bucket. Emptied before they can overflow.
+    let sums: Vec<u32> = Vec.filled(131072, 0u32); let n = d.len(); let from: u64 = 0; let spread = std.simd.u32x8.from_array([0, 8, 16, 24, 0, 0, 0, 0]); let low = std.simd.u32x8.from_array([255, 255, 255, 255, 0, 0, 0, 0]); let one = std.simd.u32x8.from_array([0, 0, 0, 0, 1, 0, 0, 0])
+    while from < n {
+        let to = std.num.min<u64>(n, from + 16000000); let i = from
+        while i < to {
+            if i + 8 <= to {
+                let v = std.simd.u32x8.load(s, i * 4); let p = v.to_array(); let k = fines(v).to_array()
+                for j in 0..8u64 { let at = (k[j].to_u64() & 8191) * 16 + (j & 1) * 8; (std.simd.u32x8.load_slice(sums, at) + (((std.simd.u32x8.splat(p[j]) >> spread) & low) | one)).store_slice(mut sums, at) }
+                i += 8; continue
+            }
+            let p = std.bytes.load_u32_le(s, i * 4); let at = fine(p) * 16
+            for a in 0u32..4 { sums[at + a.to_u64()] = sums[at + a.to_u64()] + part(p, a) }; sums[at + 4] = sums[at + 4] + 1; i += 1
+        }
+        for k in 0u64..8192 {
+            let b = f[k]; let q = sums[k * 16..k * 16 + 16]; let t = [0i64; 5]; for a in 0..5u64 { t[a] = q[a].to_i64() + q[a + 8].to_i64() }
+            f[k] = Bucket { n: b.n + t[4], r: b.r + t[0], g: b.g + t[1], b: b.b + t[2], a: b.a + t[3] }
+        }
+        for x in 0..sums.len() { sums[x] = 0u32 }
+        from = to
+    }
+    for i in 0u64..8192 { let b = f[i]; let k = above(i); let q = c[k]; c[k] = Bucket { n: q.n + b.n, r: q.r + b.r, g: q.g + b.g, b: q.b + b.b, a: q.a + b.a } }
+    let nc = std.num.min<u64>(in_use(c.view_of()), most); let nf = most - nc
+    let sorted = fullest_first(f.view_of())
+    take_away(mut c, sorted.view_of()[0..nf])
+    while nc > in_use(c.view_of()) {
+        let done = nf
+        nc = in_use(c.view_of()); nf = most - nc
+        take_away(mut c, sorted.view_of()[done..nf])
+    }
+    let pal: Vec<u32> = []; let cs = fullest_first(c.view_of())
+    for i in 0..nc { pal.push(mean(cs[i])) }
+    for i in 0..nf { pal.push(mean(sorted[i])) }
+    let rough: Vec<u8> = Vec.filled(256, 0u8); let look: Vec<u8> = Vec.filled(8192, 0u8)
+    let i = nc
+    while i > 0 { i -= 1; rough[coarse(pal[i])] = i.to_u8() }
+    for k in 0u64..8192 { look[k] = rough[above(k)] }
+    i = most
+    while i > nc { i -= 1; look[fine(pal[i])] = i.to_u8() }
+    let k: u64 = 0
+    while k + 8 <= n { let q = fines(std.simd.u32x8.load(s, k * 4)).to_array(); for j in 0..8u64 { d[k + j] = look[q[j].to_u64() & 8191] }; k += 8 }
+    while k < n { d[k] = look[fine(std.bytes.load_u32_le(s, k * 4))]; k += 1 }
+    pal
+}
+
+/// Palette numbers into `d`; the palette, four bytes a color, into `pal`. Answers with the number of colors.
+@export("bp_palette")
+pub fn bp_palette(s: [u8], mut d: [u8], mut pal: [u8], most: u32, alpha: bool) -> i32 {
+    if d.len() == 0 || d.len() > 0x7fffffff || s.len() != d.len() * 4 || most == 0 || most > 256 || pal.len() != 1024 { return -1 }
+    let p = if alpha { octree(s, mut d, most.to_u64()) } else { median_cut(s, mut d, most.to_u64()) }
+    for i in 0..p.len() { std.bytes.store_u32_le_slice(mut pal, i * 4, p[i]) }
+    p.len().to_i32() + 1
+}

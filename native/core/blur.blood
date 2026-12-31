@@ -1,0 +1,688 @@
+/// Blurring: Pillow's extended box blur (BoxBlur.c) and its small kernels (Filter.c), with the same rounding.
+namespace bpil
+
+@derive(Copy)
+struct Box { r: i64, ww: u32, fw: u32 }
+
+@overflow(wrap)
+fn box_of(radius: f32) -> Box {
+    let r = radius.to_u32()
+    let ww = (16777216.0f32 / (radius * 2.0f32 + 1.0f32)).to_u32()
+    Box { r: r.to_i64(), ww, fw: (16777216u32 - (r * 2u32 + 1u32) * ww) / 2u32 }
+}
+
+/// Pillow's box radius for a Gaussian of this width, over `n` passes.
+fn gauss_radius(radius: f32, n: i32) -> f32 {
+    let s2 = radius * radius / n.to_f32()
+    let len = (12.0 * s2.to_f64() + 1.0).sqrt().to_f32()
+    let l = ((len.to_f64() - 1.0) / 2.0).floor().to_f32()
+    let a = (2.0f32 * l + 1.0f32) * (l * (l + 1.0f32) - 3.0f32 * s2)
+    l + a / (6.0f32 * (s2 - (l + 1.0f32) * (l + 1.0f32)))
+}
+
+/// Eight bytes from `v`, picked by `idx` (each followed by an empty byte), as 32-bit numbers.
+@inline(always)
+fn eight(v: simd<u8, 16>, idx: simd<u8, 16>, one: simd<i16, 16>) -> simd<i32, 8> { std.simd.i16x16.madd(std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(v, idx)), one) }
+@inline(always)
+fn blur_lo() -> simd<u8, 16> { std.simd.u8x16.from_array([0, 255, 1, 255, 2, 255, 3, 255, 4, 255, 5, 255, 6, 255, 7, 255]) }
+@inline(always)
+fn blur_hi() -> simd<u8, 16> { std.simd.u8x16.from_array([8, 255, 9, 255, 10, 255, 11, 255, 12, 255, 13, 255, 14, 255, 15, 255]) }
+@inline(always)
+fn blur_one() -> simd<i16, 16> { std.simd.i16x16.from_array([1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0]) }
+/// Byte `which` of each of the 16 numbers in `t`, side by side.
+@inline(always)
+fn narrow(t: [u8], p0: simd<u8, 16>, p1: simd<u8, 16>, p2: simd<u8, 16>, p3: simd<u8, 16>) -> simd<u8, 16> {
+    std.simd.u8x16.swizzle(std.simd.u8x16.load(t, 0), p0) | std.simd.u8x16.swizzle(std.simd.u8x16.load(t, 16), p1) | std.simd.u8x16.swizzle(std.simd.u8x16.load(t, 32), p2) | std.simd.u8x16.swizzle(std.simd.u8x16.load(t, 48), p3)
+}
+
+/// Down the columns, a whole row of running sums at a time.
+@overflow(wrap)
+fn blur_cols(s: [u8], mut d: [u8], row: u64, h: u64, b: Box) {
+    let last = h.to_i64() - 1
+    let sums: Vec<i32> = Vec.filled(row, 0i32); let acc: [i32] = sums.view_of_mut()
+    let rest = (std.num.max<i64>(b.r - last, 0)).to_i32()
+    for i in 0..row { acc[i] = s[i].to_i32() * (b.r + 1).to_i32() + s[last.to_u64() * row + i].to_i32() * rest }
+    for y in 0i64..std.num.min<i64>(b.r, last) { let at = y.to_u64() * row; for i in 0..row { acc[i] = acc[i] + s[at + i].to_i32() } }
+    let ww = std.simd.i32x8.splat(b.ww.to_i32()); let fw = std.simd.i32x8.splat(b.fw.to_i32()); let half = std.simd.i32x8.splat(8388608); let one = blur_one(); let lo = blur_lo(); let hi = blur_hi(); let z: u8 = 255
+    let p0 = std.simd.u8x16.from_array([3, 7, 11, 15, z, z, z, z, z, z, z, z, z, z, z, z]); let p1 = std.simd.u8x16.from_array([z, z, z, z, 3, 7, 11, 15, z, z, z, z, z, z, z, z])
+    let p2 = std.simd.u8x16.from_array([z, z, z, z, z, z, z, z, 3, 7, 11, 15, z, z, z, z]); let p3 = std.simd.u8x16.from_array([z, z, z, z, z, z, z, z, z, z, z, z, 3, 7, 11, 15]); let t = [0u8; 64]
+    for y in 0i64..last + 1 {
+        let o = s[std.num.max<i64>(y - b.r - 1, 0).to_u64() * row..][..row]; let f = s[std.num.min<i64>(y + b.r + 1, last).to_u64() * row..][..row]
+        let n = s[std.num.min<i64>(y + b.r, last).to_u64() * row..][..row]; let at = y.to_u64() * row
+        let i: u64 = 0
+        while i + 16 <= row {
+            let vo = std.simd.u8x16.load(o, i); let vf = std.simd.u8x16.load(f, i); let vn = std.simd.u8x16.load(n, i)
+            let o0 = eight(vo, lo, one); let o1 = eight(vo, hi, one)
+            let a0 = std.simd.i32x8.load_slice(acc, i) + eight(vn, lo, one) - o0; let a1 = std.simd.i32x8.load_slice(acc, i + 8) + eight(vn, hi, one) - o1
+            std.simd.i32x8.store_slice(a0, mut acc, i); std.simd.i32x8.store_slice(a1, mut acc, i + 8)
+            (a0 * ww + (o0 + eight(vf, lo, one)) * fw + half).store(mut t, 0); (a1 * ww + (o1 + eight(vf, hi, one)) * fw + half).store(mut t, 32)
+            narrow(t, p0, p1, p2, p3).store(mut d, at + i)
+            i += 16
+        }
+        while i < row {
+            let out = o[i].to_i32(); let a = acc[i] + n[i].to_i32() - out
+            acc[i] = a; d[at + i] = ((a.to_u32() * b.ww + (out + f[i].to_i32()).to_u32() * b.fw + 8388608u32) >> 24).to_u8()
+            i += 1
+        }
+    }
+}
+
+/// A box small enough for sums in 16 bits, and how to divide them. For a whole radius `m` is a 16-bit reciprocal and `by` the shift after it.
+@derive(Copy)
+struct Small { r: u64, wh: i32, wl: i32, bias: i32, m: i32, by: i32 }
+@overflow(wrap)
+fn small_of(radius: f32) -> Small {
+    let b = box_of(radius); let r = b.r.to_u32(); let wide = r * 2u32 + 1u32; let m: u32 = 0; let by: u32 = 0
+    // For a whole radius up to 90 the result is the sum over `wide`, rounded: the fractions left out are smaller than the distance to the next tie.
+    if radius == r.to_f32() && r <= 90 {
+        while (65536u32 << (by + 1)) / wide + 1 < 65536 { by += 1 }
+        m = (65536u32 << by) / wide + 1
+        if (m * wide - (65536u32 << by)) * 256 >= 32768 { m = 0 }
+    }
+    // Both weights in halves of 12 bits, so that a pair of products adds up in 32 bits.
+    Small { r: b.r.to_u64(), wh: ((b.ww >> 12) | ((b.fw >> 12) << 16)).to_i32(), wl: ((b.ww & 4095) | ((b.fw & 4095) << 16)).to_i32(), bias: (b.ww * 32768u32 + 8388608u32).to_i32(), m: m.to_i32(), by: by.to_i32() }
+}
+@inline(always)
+@overflow(wrap)
+fn shared(a: simd<i16, 16>, e: simd<i16, 16>, wh: simd<i16, 16>, wl: simd<i16, 16>, bias: simd<i32, 8>) -> simd<i16, 16> {
+    let p = lo16(a, e); let q = hi16(a, e)
+    let x = (std.simd.i16x16.madd(p, wh) << 12) + std.simd.i16x16.madd(p, wl) + bias
+    let y = (std.simd.i16x16.madd(q, wh) << 12) + std.simd.i16x16.madd(q, wl) + bias
+    packs(u_i(i_u(x) >> 24), u_i(i_u(y) >> 24))
+}
+/// One row of one pass: `o` leaves the box, `n` enters it, `f` is the one after. `acc` holds the sums, even bytes and odd bytes apart.
+@overflow(wrap)
+fn blur_row(o: [u8], n: [u8], f: [u8], mut acc: [u8], mut d: [u8], b: Small, box: Box, nil: u64) {
+    let w = d.len(); let i: u64 = 0
+    if b.m != 0 {
+        let half = i16s(b.r.to_i32()); let by = b.by.to_u16(); let t = [0u8; 80]; i16s(b.m).store(mut t, 0); i16s(b.m).store(mut t, 32); let z = nil
+        while i + 32 <= w {
+            // `z` stays 0, but the compiler can't tell, so it reads the numbers each time and keeps to 16-bit products.
+            z = (z * 3) & 15; let m = t[z..z + 64]
+            let vo = std.simd.u8x32.load(o, i); let vn = std.simd.u8x32.load(n, i)
+            let e = std.simd.i16x16.load(acc, i * 2) + evens(vn) - evens(vo); let q = std.simd.i16x16.load(acc, i * 2 + 32) + odds(vn) - odds(vo)
+            e.store(mut acc, i * 2); q.store(mut acc, i * 2 + 32)
+            weave(shr16(mulhiu(e + half, std.simd.i16x16.load(m, 0)), by), shr16(mulhiu(q + half, std.simd.i16x16.load(m, 32)), by)).store(mut d, i)
+            i += 32
+        }
+    } else {
+        let wh = i_s(std.simd.i32x8.splat(b.wh)); let wl = i_s(std.simd.i32x8.splat(b.wl)); let bias = std.simd.i32x8.splat(b.bias); let flip = i16s(-32768)
+        while i + 32 <= w {
+            let vo = std.simd.u8x32.load(o, i); let vn = std.simd.u8x32.load(n, i); let vf = std.simd.u8x32.load(f, i); let oe = evens(vo); let oo = odds(vo)
+            let e = std.simd.i16x16.load(acc, i * 2) + evens(vn) - oe; let q = std.simd.i16x16.load(acc, i * 2 + 32) + odds(vn) - oo
+            e.store(mut acc, i * 2); q.store(mut acc, i * 2 + 32)
+            weave(shared(e ^ flip, oe + evens(vf), wh, wl, bias), shared(q ^ flip, oo + odds(vf), wh, wl, bias)).store(mut d, i)
+            i += 32
+        }
+    }
+    while i < w {
+        let at = i * 2; let out = o[i].to_u32(); let a = std.bytes.load_u16_le(acc, at).to_u32() + n[i].to_u32() - out
+        std.bytes.store_u16_le_slice(mut acc, at, a.to_u16())
+        d[i] = ((a * box.ww + (out + f[i].to_u32()) * box.fw + 8388608u32) >> 24).to_u8()
+        i += 1
+    }
+}
+/// The sums before the first row: the first row r + 1 times, then the rows after it.
+@overflow(wrap)
+fn blur_start(s: [u8], at: u64, step: u64, slots: u64, mut acc: [u8], w: u64, last: u64, r: u64) {
+    let wide = w / 32 * 32
+    for i in 0..w {
+        // Within the wide part, even bytes of each 32 come first and odd ones after.
+        let to = if i < wide { i / 32 * 64 + (i & 1) * 32 + (i & 31) / 2 * 2 } else { i * 2 }
+        let a = s[at + i].to_u32() * (r + 1).to_u32()
+        for y in 0..r { a += s[at + (std.num.min<u64>(y, last) % slots) * step + i].to_u32() }
+        std.bytes.store_u16_le_slice(mut acc, to, a.to_u16())
+    }
+}
+/// Where a pass reads for row `y`: the row that leaves, the one that enters and the one after.
+@inline(always)
+fn around(y: u64, r: u64, last: u64) -> (u64, u64, u64) { (if y > r + 1 { y - r - 1 } else { 0 }, std.num.min<u64>(y + r, last), std.num.min<u64>(y + r + 1, last)) }
+/// One pass down a strip `w` bytes wide, or three, each just behind the one before it, so that the rows between them (`one` and `two`) stay close by.
+fn blur_strip(s: [u8], at: u64, step: u64, mut d: [u8], to: u64, dstep: u64, w: u64, h: u64, n: u64, b: Small, box: Box, mut acc: [u8], mut one: [u8], mut two: [u8], nil: u64) {
+    let last = h - 1; let slots = std.num.min<u64>(2 * b.r + 3, h); let late = b.r + 1
+    blur_start(s, at, step, h, mut acc[0..2 * w], w, last, b.r)
+    for t in 0..h + (n - 1) * late {
+        if t <= last {
+            let x = around(t, b.r, last); let o = s[at + x.0 * step..][..w]; let e = s[at + x.1 * step..][..w]; let f = s[at + x.2 * step..][..w]
+            if n == 1 { let q = to + t * dstep; blur_row(o, e, f, mut acc[0..2 * w], mut d[q..q + w], b, box, nil) } else { let q = t % slots * w; blur_row(o, e, f, mut acc[0..2 * w], mut one[q..q + w], b, box, nil) }
+        }
+        if n == 1 { continue }
+        if t >= late && t - late <= last {
+            let y = t - late; let x = around(y, b.r, last); let q = y % slots * w
+            if y == 0 { blur_start(one, 0, w, slots, mut acc[2 * w..4 * w], w, last, b.r) }
+            blur_row(one[x.0 % slots * w..][..w], one[x.1 % slots * w..][..w], one[x.2 % slots * w..][..w], mut acc[2 * w..4 * w], mut two[q..q + w], b, box, nil)
+        }
+        if t >= 2 * late {
+            let y = t - 2 * late; let x = around(y, b.r, last); let q = to + y * dstep
+            if y == 0 { blur_start(two, 0, w, slots, mut acc[4 * w..6 * w], w, last, b.r) }
+            blur_row(two[x.0 % slots * w..][..w], two[x.1 % slots * w..][..w], two[x.2 % slots * w..][..w], mut acc[4 * w..6 * w], mut d[q..q + w], b, box, nil)
+        }
+    }
+}
+/// Along the rows: a band of rows at a time is turned, blurred down its columns and turned back.
+fn blur_along(s: [u8], mut d: [u8], w: u64, h: u64, px: u64, n: u64, radius: f32, nil: u64) {
+    let b = small_of(radius); let band = std.num.min<u64>(128 / px, h); let wide = band * px; let slots = std.num.min<u64>(2 * b.r + 3, w)
+    let t: Vec<u8> = Vec.filled(w * wide, 0u8); let u: Vec<u8> = Vec.filled(w * wide, 0u8); let acc: Vec<u8> = Vec.filled(n * 2 * wide, 0u8)
+    let one: Vec<u8> = Vec.filled(if n > 1 { slots * wide } else { 0 }, 0u8); let two: Vec<u8> = Vec.filled(if n > 1 { slots * wide } else { 0 }, 0u8); let y: u64 = 0
+    while y < h {
+        let k = std.num.min<u64>(band, h - y); let part = w * k * px; let a = y * w * px; let row = k * px
+        let _ = bp_turn_of(s[a..a + part], mut t[0..part], w, k, px, 5)
+        blur_strip(t[0..part], 0, row, mut u[0..part], 0, row, row, w, n, b, box_of(radius), mut acc[0..n * 2 * row], mut one, mut two, nil)
+        let _ = bp_turn_of(u[0..part], mut d[a..a + part], k, w, px, 5)
+        y += k
+    }
+}
+/// Down the columns, a strip at a time.
+fn blur_down(s: [u8], mut d: [u8], row: u64, h: u64, n: u64, radius: f32, nil: u64) {
+    let b = small_of(radius); let strip = std.num.min<u64>(if n == 1 { row } else { 1024 }, row); let slots = std.num.min<u64>(2 * b.r + 3, h); let acc: Vec<u8> = Vec.filled(n * 2 * strip, 0u8)
+    let one: Vec<u8> = Vec.filled(if n > 1 { slots * strip } else { 0 }, 0u8); let two: Vec<u8> = Vec.filled(if n > 1 { slots * strip } else { 0 }, 0u8); let x: u64 = 0
+    while x < row {
+        let w = std.num.min<u64>(strip, row - x)
+        blur_strip(s, x, row, mut d, x, row, w, h, n, b, box_of(radius), mut acc[0..n * 2 * w], mut one, mut two, nil)
+        x += w
+    }
+}
+
+/// A narrow box along a row, each sum added up afresh. `s` has room for the box at both ends, so that byte `pad + i` belongs to result `i`, and both sides reach a multiple of 32.
+@overflow(wrap)
+fn row_near(s: [u8], pad: u64, px: u64, r: u64, mut d: [u8], w: u64, b: Small, nil: u64) {
+    let i: u64 = 0; let n = 2 * r + 1; let from = pad - r * px; let reach = n * px + 32
+    if b.m != 0 {
+        let half = i16s(b.r.to_i32()); let by = b.by.to_u16(); let t = [0u8; 80]; i16s(b.m).store(mut t, 0); i16s(b.m).store(mut t, 32); let z = nil
+        while i < w {
+            z = (z * 3) & 15; let m = t[z..z + 64]; let q = s[from + i..][..reach]
+            let e = half; let o = half
+            for k in 0..n { let v = std.simd.u8x32.load(q, k * px); e = e + evens(v); o = o + odds(v) }
+            weave(shr16(mulhiu(e, std.simd.i16x16.load(m, 0)), by), shr16(mulhiu(o, std.simd.i16x16.load(m, 32)), by)).store(mut d, i)
+            i += 32
+        }
+    } else {
+        let wh = i_s(std.simd.i32x8.splat(b.wh)); let wl = i_s(std.simd.i32x8.splat(b.wl)); let bias = std.simd.i32x8.splat(b.bias); let flip = i16s(-32768)
+        while i < w {
+            let q = s[from + i - px..][..reach + px * 2]
+            let e = i16s(0); let o = i16s(0)
+            for k in 1..n + 1 { let v = std.simd.u8x32.load(q, k * px); e = e + evens(v); o = o + odds(v) }
+            let x = std.simd.u8x32.load(q, 0); let y = std.simd.u8x32.load(q, (n + 1) * px)
+            weave(shared(e ^ flip, evens(x) + evens(y), wh, wl, bias), shared(o ^ flip, odds(x) + odds(y), wh, wl, bias)).store(mut d, i)
+            i += 32
+        }
+    }
+}
+/// One narrow box blur in both directions: rows are blurred as they are needed, and only as many are kept as the way down looks at.
+fn box_near(s: [u8], mut d: [u8], w: u64, h: u64, px: u64, x: f32, y: f32, nil: u64) {
+    let row = w * px; let a = small_of(x); let b = small_of(y); let pad = (a.r + 1) * px; let last = h - 1
+    let slots = std.num.min<u64>(2 * b.r + 3, h); let step = (row + 63) / 64 * 64 + 64; let done: u64 = 0
+    let ring: Vec<u8> = Vec.filled(slots * step, 0u8); let line: Vec<u8> = Vec.filled(row + pad * 2 + 96, 0u8); let acc: Vec<u8> = Vec.filled(row * 2, 0u8)
+    for q in 0..h {
+        while done < std.num.min<u64>(q + b.r + 2, h) {
+            let f = s[done * row..][..row]; copy(mut line[pad..pad + row], f)
+            for k in 0..pad { line[k] = f[k % px]; line[pad + row + k] = f[row - px + k % px] }
+            let o = done % slots * step; let e = o + step - 32
+            match a.r {
+                0 => row_near(line, pad, px, 0, mut ring[o..e], row, a, nil), 1 => row_near(line, pad, px, 1, mut ring[o..e], row, a, nil), 2 => row_near(line, pad, px, 2, mut ring[o..e], row, a, nil),
+                3 => row_near(line, pad, px, 3, mut ring[o..e], row, a, nil), _ => row_near(line, pad, px, 4, mut ring[o..e], row, a, nil),
+            }
+            done += 1
+        }
+        if q == 0 { blur_start(ring, 0, step, slots, mut acc, row, last, b.r) }
+        let e = around(q, b.r, last)
+        blur_row(ring[e.0 % slots * step..][..row], ring[e.1 % slots * step..][..row], ring[e.2 % slots * step..][..row], mut acc, mut d[q * row..][..row], b, box_of(y), nil)
+    }
+}
+
+/// One pass of a narrow box, each sum added up afresh: `s[0]` and `s[2r + 2]` are the rows, or the row moved sideways, on which the box ends, the rest lie in it.
+@inline(always)
+@overflow(wrap)
+fn pass_near(s: [[u8]; 7], r: u64, mut d: [u8], b: Small) {
+    let wh = i_s(std.simd.i32x8.splat(b.wh)); let wl = i_s(std.simd.i32x8.splat(b.wl)); let bias = std.simd.i32x8.splat(b.bias); let flip = i16s(-32768); let m = 2 * r + 1; let i: u64 = 0; let w = d.len()
+    let u: [[u8]; 7] = [s[0][0..w]; 7]; for k in 0..m + 2 { u[k] = s[k][0..w] }
+    while i + 32 <= w {
+        let v = std.simd.u8x32.load(u[1], i); let e = evens(v); let o = odds(v)
+        for k in 2..m + 1 { let v = std.simd.u8x32.load(u[k], i); e = e + evens(v); o = o + odds(v) }
+        let x = std.simd.u8x32.load(u[0], i); let y = std.simd.u8x32.load(u[m + 1], i)
+        weave(shared(e ^ flip, evens(x) + evens(y), wh, wl, bias), shared(o ^ flip, odds(x) + odds(y), wh, wl, bias)).store(mut d, i)
+        i += 32
+    }
+}
+@inline(never)
+fn pass_0(s: [[u8]; 7], mut d: [u8], b: Small) { pass_near(s, 0, mut d, b) }
+@inline(never)
+fn pass_1(s: [[u8]; 7], mut d: [u8], b: Small) { pass_near(s, 1, mut d, b) }
+@inline(never)
+fn pass_2(s: [[u8]; 7], mut d: [u8], b: Small) { pass_near(s, 2, mut d, b) }
+fn pass_by(s: [[u8]; 7], mut d: [u8], b: Small) { match b.r { 0 => pass_0(s, mut d, b), 1 => pass_1(s, mut d, b), _ => pass_2(s, mut d, b) } }
+/// A pass along a row: `at` is where the box of the first result ends on its left.
+fn pass_along(l: [u8], at: u64, px: u64, mut d: [u8], b: Small) { let r: [[u8]; 7] = [l[0..0]; 7]; for j in 0..2 * b.r + 3 { r[j] = l[at + j * px..][..d.len()] }; pass_by(r, mut d, b) }
+/// A pass down, to row `y`: `l` holds the latest rows, as many as the box looks at, `step` bytes apart.
+fn pass_down(l: [u8], step: u64, y: u64, last: u64, mut d: [u8], b: Small) {
+    let late = b.r + 1; let slots = 2 * b.r + 3; let r: [[u8]; 7] = [l[0..0]; 7]
+    for j in 0..slots { let z = if y + j < late { 0 } else { std.num.min<u64>(y + j - late, last) }; r[j] = l[z % slots * step..][..d.len()] }
+    pass_by(r, mut d, b)
+}
+/// Where a picture ends, its last pixel is repeated outwards: `n` bytes of a row are there from `at` on, `to` are wanted, and `pad` in front.
+fn ends_out(mut l: [u8], at: u64, n: u64, to: u64, px: u64, pad: u64) {
+    for k in 0..pad { l[at - pad + k] = l[at + k % px] }
+    for k in n..to { l[at + k] = l[at + n - px + (k - n) % px] }
+}
+/// A narrow Gaussian blur as Pillow does it, three passes along the rows and three down, a strip at a time and each pass just behind the one before it.
+fn gauss_near(s: [u8], mut d: [u8], w: u64, h: u64, px: u64, x: f32, y: f32) {
+    let row = w * px; let a = small_of(x); let b = small_of(y); let last = h - 1; let strip: u64 = 1024; let pad = (a.r + 1) * px; let room = strip + 6 * 16 + 64
+    let late = b.r + 1; let slots = 2 * b.r + 3; let step = strip + 64; let line = [0u8; 1024]
+    let rings: Vec<u8> = Vec.filled(slots * step, 0u8); let next: Vec<u8> = Vec.filled(slots * step, 0u8); let then: Vec<u8> = Vec.filled(slots * step, 0u8); let one: Vec<u8> = Vec.filled(room * 2, 0u8); let two: Vec<u8> = Vec.filled(room * 2, 0u8); let left: u64 = 0
+    while left < row {
+        let n = std.num.min<u64>(strip, row - left); let whole = (n + 31) / 32 * 32
+        for t in 0..h + 3 * late {
+            if t <= last {
+                // The strip and what the three passes look at on either side of it.
+                let q = s[t * row..][..row]; let lo = if left > 3 * pad { left - 3 * pad } else { 0 }; let hi = std.num.min<u64>(left + n + 3 * pad, row); let at = 3 * pad + 32 + lo - left
+                copy(mut one[at..at + hi - lo], q[lo..hi]); let o = t % slots * step
+                for k in 1..4u64 {
+                    // After pass k the strip still needs (3 - k) pads around it.
+                    let from = 3 * pad + 32 - (3 - k) * pad; let len = (n + 2 * (3 - k) * pad + 31) / 32 * 32
+                    if k == 2 { ends_out(mut two, 3 * pad + 32, std.num.min<u64>(n + 3 * pad, row - left), n + 3 * pad, px, if left == 0 { 3 * pad } else { 0 }) } else { ends_out(mut one, 3 * pad + 32, std.num.min<u64>(n + 3 * pad, row - left), n + 3 * pad, px, if left == 0 { 3 * pad } else { 0 }) }
+                    let to = from + len
+                    if k == 1 { pass_along(one, from - pad, px, mut two[from..to], a) } else if k == 2 { pass_along(two, from - pad, px, mut one[from..to], a) } else { pass_along(one, from - pad, px, mut rings[o..o + whole], a) }
+                }
+            }
+            for k in 1..4u64 {
+                if t < k * late { break }
+                let y = t - k * late; if y > last { continue }
+                let o = y % slots * step
+                if k == 1 { pass_down(rings, step, y, last, mut next[o..o + whole], b) } else if k == 2 { pass_down(next, step, y, last, mut then[o..o + whole], b) }
+                else if n == whole { pass_down(then, step, y, last, mut d[y * row + left..][..n], b) }
+                else { pass_down(then, step, y, last, mut line[0..whole], b); copy(mut d[y * row + left..][..n], line[0..n]) }
+            }
+        }
+        left += n
+    }
+}
+
+/// `nil` is 0, but only the caller knows: see blur_row and paired. `n` box blurs in each direction; `gauss` turns Gaussian widths into box radii first. The result is in `d`; `m` is scratch of the same size, or empty at first: -7 asks for it. `ring` and `line` are scratch for narrow blurs.
+@export("bp_blur")
+pub fn bp_blur(s: [u8], mut d: [u8], mut m: [u8], w: u64, h: u64, px: u64, rx: f32, ry: f32, n: i32, gauss: bool, mut ring: [u8], mut line: [u8], nil: u64) -> i32 {
+    if (px != 1 && px != 4) || w == 0 || h == 0 || w > 1000000 || h > 1000000 || s.len() != w * h * px || d.len() != s.len() || n < 1 || n > 100 { return -1 }
+    let x = if gauss { gauss_radius(rx, n) } else { rx }; let y = if gauss { gauss_radius(ry, n) } else { ry }
+    if !(x >= 0.0f32 && y >= 0.0f32 && x < 2147483648.0f32 && y < 2147483648.0f32) { return -1 }
+    let todo = (if x != 0.0f32 { n } else { 0 }) + (if y != 0.0f32 { n } else { 0 })
+    if todo == 0 { copy(mut d, s); return 1 }
+    if (n == 1 || n == 3) && x < 127.0f32 && y < 127.0f32 {
+        let k = n.to_u64()
+        let tx = 6 * (x.to_u64() + 1); let ty = 6 * (y.to_u64() + 1)
+        if gauss && n == 3 && x < 4.0f32 && y < 4.0f32 && w >= tx && h >= ty {
+            let a = taps_of(x); let b = taps_of(y)
+            if a.mid.len() <= 10 && b.mid.len() <= 10 && ring.len() >= 25 * 4160 && line.len() >= 4416 { blur_once(s, mut d, w, h, px, a, b, mut ring, mut line, nil); return 1 }
+        }
+        if n == 3 && x != 0.0f32 && y != 0.0f32 && x < 3.0f32 && y < 3.0f32 && w > 6 * (x.to_u64() + 1) { gauss_near(s, mut d, w, h, px, x, y); return 1 }
+        if n == 1 && x != 0.0f32 && y != 0.0f32 && x < 5.0f32 { box_near(s, mut d, w, h, px, x, y, nil); return 1 }
+        if x != 0.0f32 && y != 0.0f32 && m.len() != s.len() { return -7 }
+        if y == 0.0f32 { blur_along(s, mut d, w, h, px, k, x, nil) } else if x == 0.0f32 { blur_down(s, mut d, w * px, h, k, y, nil) }
+        else { blur_along(s, mut m, w, h, px, k, x, nil); blur_down(m, mut d, w * px, h, k, y, nil) }
+        return 1
+    }
+    if m.len() != s.len() { return -7 }
+    // Wide or unusual ones. Rows are turned into columns and back, since a whole row of columns goes at once. `at_d` says which buffer holds the picture.
+    let at_d = false; let first = true
+    if x != 0.0f32 {
+        // Turn, n passes, turn: n + 2 moves; start so that the result ends in `d` when nothing follows.
+        turned(s, mut m, w, h, px)
+        let to_d = true; let bx = box_of(x)
+        for _ in 0i32..n { if to_d { blur_cols(m, mut d, h * px, w, bx) } else { blur_cols(d, mut m, h * px, w, bx) }; to_d = !to_d }
+        if to_d { turned(m, mut d, h, w, px); at_d = true } else { turned(d, mut m, h, w, px); at_d = false }
+        first = false
+    }
+    if y != 0.0f32 {
+        let by = box_of(y)
+        for _ in 0i32..n {
+            if first { blur_cols(s, mut m, w * px, h, by); first = false } else if at_d { blur_cols(d, mut m, w * px, h, by); at_d = false; continue } else { blur_cols(m, mut d, w * px, h, by); at_d = true; continue }
+            at_d = false
+        }
+    }
+    if !at_d { copy(mut d, m) }
+    1
+}
+/// The three box blurs as one set of weights, in 65536ths: `mid[k]` for the pixels k steps away, and for each of the first `reach` pixels a row of `edge`,
+/// where every pass repeats the edge pixel of what it is given.
+struct Taps { reach: u64, mid: Vec<u16>, edge: Vec<u16> }
+fn taps_of(radius: f32) -> Taps {
+    if radius == 0.0f32 { return Taps { reach: 0, mid: Vec.filled(1, 65535u16), edge: [] } }
+    let b = box_of(radius); let late = b.r.to_u64() + 1; let reach = 3 * late; let n = 2 * reach + 1
+    let mid: Vec<u16> = []; let edge: Vec<u16> = []
+    for x in 0..reach + 1 {
+        // From one pixel of the result back through the passes to what it is made of.
+        let a: Vec<f64> = Vec.filled(n, 0.0); a[x] = 1.0
+        for _ in 0..3 {
+            let c: Vec<f64> = Vec.filled(n, 0.0)
+            for j in 0..n {
+                if a[j] == 0.0 { continue }
+                for k in 0..2 * late + 1 {
+                    let to = if x == reach { j + k - late } else if j + k > late { j + k - late } else { 0 }
+                    c[to] = c[to] + a[j] * (if k == 0 || k == 2 * late { b.fw.to_f64() } else { b.ww.to_f64() }) / 16777216.0
+                }
+            }
+            a = c
+        }
+        let sum: i64 = 0; let top: u64 = 0; let whole: Vec<i64> = []
+        // The faint ends are left out: together less than a 1,024th.
+        let from: u64 = 0; if x == reach { let faint = 0.0; while faint + 2.0 * a[from] < 0.0009765625 { faint += 2.0 * a[from]; from += 1 } }
+        for j in 0..n { let v = if j < from || j + from >= n { 0 } else { (a[j] * 65536.0 + 0.5).to_i64() }; whole.push(v); sum += v; if v > whole[top] { top = j } }
+        whole[top] = whole[top] + 65536 - sum
+        if x == reach { for k in 0..reach + 1 - from { mid.push(std.num.min<i64>(whole[reach + k], 65535).to_u16()) } }
+        else { for j in 0..n - 1 { edge.push(std.num.min<i64>(whole[j], 65535).to_u16()) } }
+    }
+    Taps { reach, mid, edge }
+}
+@inline(always)
+fn put16(mut d: [u8], i: u64, v: u16) { std.bytes.store_u16_le_slice(mut d, i * 2, v) }
+@inline(always)
+fn get16(s: [u8], i: u64) -> u16 { std.bytes.load_u16_le(s, i * 2) }
+@inline(always)
+@overflow(wrap)
+fn pair_up(a: simd<i16, 16>, b: simd<i16, 16>, e: [u8], f: [u8], m: [u8]) -> (simd<i16, 16>, simd<i16, 16>) {
+    (a + mulhiu(std.simd.i16x16.load(e, 0) + std.simd.i16x16.load(f, 0), std.simd.i16x16.load(m, 0)), b + mulhiu(std.simd.i16x16.load(e, 32) + std.simd.i16x16.load(f, 32), std.simd.i16x16.load(m, 32)))
+}
+/// Rows of 16-bit numbers added up in pairs that share a weight, 32 at a time: rows `half` - k and `half` + k. The middle one counts as a pair with itself.
+/// `half` is a plain number at every call, so that the inner loop unrolls. Returns how far it came.
+@inline(always)
+@overflow(wrap)
+fn paired(s: [u8], at: [u64], half: u64, t: [u8], mut d: [u8], w: u64, last: bool, add: i32, nil: u64) -> u64 {
+    let long = w * 2; let u: [[u8]; 10] = [s[0..0]; 10]; let v: [[u8]; 10] = [s[0..0]; 10]
+    for k in 0..half + 1 { u[k] = s[at[half - k]..][..long]; v[k] = s[at[half + k]..][..long] }
+    let more = i16s(add); let i: u64 = 0; let z = nil
+    while i + 64 <= long {
+        // `z` stays 0, but the compiler can't tell, so it reads the weights each time and keeps to 16-bit products.
+        z = (z * 3) & 15; let m = t[z..z + 640]; let a = more; let b = more
+        // In fives, which the compiler still unrolls.
+        for k in 0..std.num.min<u64>(half + 1, 5) { let r = pair_up(a, b, u[k][i..i + 64], v[k][i..i + 64], m[k * 64..k * 64 + 64]); a = r.0; b = r.1 }
+        if half >= 5 { for k in 5..std.num.min<u64>(half + 1, 10) { let r = pair_up(a, b, u[k][i..i + 64], v[k][i..i + 64], m[k * 64..k * 64 + 64]); a = r.0; b = r.1 } }
+        if last { cross(packus(shr16(a, 7), shr16(b, 7))).store(mut d, i / 2) } else { a.store(mut d, i); b.store(mut d, i + 32) }
+        i += 64
+    }
+    i / 2
+}
+/// Rows of 16-bit numbers added up with a weight each: `at` says where each row starts. `pairs`: rows at k and n - 1 - k share a weight.
+@overflow(wrap)
+fn weigh(s: [u8], at: [u64], weights: [u16], pairs: bool, mut d: [u8], w: u64, last: bool, add: i32, nil: u64) {
+    let n = at.len(); let half = n / 2; let i: u64 = 0
+    if pairs {
+        let t = [0u8; 656]
+        for k in 0..weights.len() { let m = std.simd.u16x16.splat(if k == 0 { weights[0] / 2 } else { weights[k] }); m.store(mut t, k * 64); m.store(mut t, k * 64 + 32) }
+i = match half {
+            0 => paired(s, at, 0, t, mut d, w, last, add, nil),
+            1 => if last { paired(s, at, 1, t, mut d, w, true, add, nil) } else { paired(s, at, 1, t, mut d, w, false, add, nil) },
+            2 => if last { paired(s, at, 2, t, mut d, w, true, add, nil) } else { paired(s, at, 2, t, mut d, w, false, add, nil) },
+            3 => if last { paired(s, at, 3, t, mut d, w, true, add, nil) } else { paired(s, at, 3, t, mut d, w, false, add, nil) },
+            4 => if last { paired(s, at, 4, t, mut d, w, true, add, nil) } else { paired(s, at, 4, t, mut d, w, false, add, nil) },
+            5 => if last { paired(s, at, 5, t, mut d, w, true, add, nil) } else { paired(s, at, 5, t, mut d, w, false, add, nil) },
+            6 => if last { paired(s, at, 6, t, mut d, w, true, add, nil) } else { paired(s, at, 6, t, mut d, w, false, add, nil) },
+            7 => if last { paired(s, at, 7, t, mut d, w, true, add, nil) } else { paired(s, at, 7, t, mut d, w, false, add, nil) },
+            8 => if last { paired(s, at, 8, t, mut d, w, true, add, nil) } else { paired(s, at, 8, t, mut d, w, false, add, nil) },
+            9 => if last { paired(s, at, 9, t, mut d, w, true, add, nil) } else { paired(s, at, 9, t, mut d, w, false, add, nil) },
+            _ => 0,
+        }
+    }
+    if !pairs {
+        while i + 16 <= w {
+            let a = i16s(add)
+            for k in 0..n { a = a + mulhiu(std.simd.i16x16.load(s, at[k] + i * 2), w_s(std.simd.u16x16.splat(weights[k]))) }
+            if last { let t = [0u8; 32]; cross(packus(shr16(a, 7), i16s(0))).store(mut t, 0); copy(mut d[i..i + 16], t[0..16]) } else { a.store(mut d, i * 2) }
+            i += 16
+        }
+    }
+    while i < w {
+        let a = add.to_u32()
+        if pairs {
+            a += (get16(s, at[half] / 2 + i).to_u32() * weights[0].to_u32()) >> 16
+            for k in 1..half + 1 { a += ((get16(s, at[half - k] / 2 + i).to_u32() + get16(s, at[half + k] / 2 + i).to_u32()) * weights[k].to_u32()) >> 16 }
+        } else { for k in 0..n { a += (get16(s, at[k] / 2 + i).to_u32() * weights[k].to_u32()) >> 16 } }
+        if last { d[i] = (a >> 7).to_u8() } else { put16(mut d, i, a.to_u16()) }
+        i += 1
+    }
+}
+/// A narrow Gaussian blur in one step per direction instead of Pillow's three, with the same weights as those three together.
+/// It rounds once where Pillow rounds six times, so a value can differ from Pillow's by a level or two.
+@overflow(wrap)
+fn blur_once(s: [u8], mut d: [u8], w: u64, h: u64, px: u64, x: Taps, y: Taps, mut ring: [u8], mut line: [u8], nil: u64) {
+    // Values are kept times 128. `line` is a piece of a row with room at both ends, `ring` holds the pieces blurred sideways that are still needed.
+    // The picture goes in strips, so that the ring stays close by.
+    let row = w * px; let xr = x.reach; let yr = y.reach; let slots = 2 * yr + 1; let pad = xr * px; let strip: u64 = 2048; let wide: u64 = 4096 + 64
+    // `line` starts a little further into its page than any piece of the ring: see by_whole.
+    let xh = x.mid.len() - 1; let yh = y.mid.len() - 1; let sideways: Vec<u64> = []; for k in 0..2 * xh + 1 { sideways.push((xr - xh + k) * px * 2) }
+    let ends: [simd<i32, 8>; 24] = [std.simd.i32x8.splat(0); 24]; let rows: Vec<u64> = Vec.filled(slots, 0u64); let left: u64 = 0
+    while left < row {
+        let n = std.num.min<u64>(strip, row - left); let lo = if left > pad { left - pad } else { 0 }; let hi = std.num.min<u64>(left + n + pad, row); let first = lo + pad - left; let done: u64 = 0
+        for o in 0..h {
+            while done < std.num.min<u64>(o + yr + 1, h) {
+                let q = s[done * row..][..row]; let part = q[lo..hi]; let i: u64 = 0
+                while i + 32 <= part.len() {
+                    (std.simd.i16x16.widen_u8(std.simd.u8x16.load(part, i)) << 7).store(mut line, (first + i) * 2); (std.simd.i16x16.widen_u8(std.simd.u8x16.load(part, i + 16)) << 7).store(mut line, (first + i) * 2 + 32)
+                    i += 32
+                }
+                while i < part.len() { put16(mut line, first + i, part[i].to_u16() << 7); i += 1 }
+                let to = done % slots * wide
+                weigh(line, sideways, x.mid, true, mut ring[to..to + n * 2], n, false, (xh / 2).to_i32(), nil)
+                if left < pad || left + n + pad > row {
+                    // Pixels near the left end (lanes 0 to 3) and the right end (4 to 7) have weights of their own.
+                    for k in 0..2 * xr { let v = [0i32; 8]; for c in 0..px { v[c] = q[k * px + c].to_i32() << 7; v[c + 4] = q[(w - 1 - k) * px + c].to_i32() << 7 }; ends[k] = std.simd.i32x8.from_array(v) }
+                    for e in 0..xr {
+                        let u = x.edge[e * 2 * xr..][..2 * xr]; let sum = std.simd.i32x8.splat(32768)
+                        for k in 0..2 * xr { sum = sum + ends[k] * std.simd.i32x8.splat(u[k].to_i32()) }
+                        let v = i_u(sum).to_array()
+                        for c in 0..px {
+                            let at = e * px + c; let far = (w - 1 - e) * px + c
+                            if at >= left && at < left + n { put16(mut ring, to / 2 + at - left, (v[c] >> 16).to_u16()) }
+                            if far >= left && far < left + n { put16(mut ring, to / 2 + far - left, (v[c + 4] >> 16).to_u16()) }
+                        }
+                    }
+                }
+                done += 1
+            }
+            let to = o * row + left
+            if o < yr || o + yr >= h {
+                // Rows near the top or the bottom have weights of their own.
+                let e = if o < yr { o } else { h - 1 - o }
+                for k in 0..2 * yr { rows[k] = (if o < yr { k } else { h - 1 - k }) % slots * wide }
+                weigh(ring, rows[0..2 * yr], y.edge[e * 2 * yr..][..2 * yr], false, mut d[to..to + n], n, true, 64 + yr.to_i32(), nil)
+            } else {
+                for k in 0..2 * yh + 1 { rows[k] = (o + k - yh) % slots * wide }
+                weigh(ring, rows[0..2 * yh + 1], y.mid, true, mut d[to..to + n], n, true, 64 + (yh / 2).to_i32(), nil)
+            }
+        }
+        left += n
+    }
+}
+fn turned(s: [u8], mut d: [u8], w: u64, h: u64, px: u64) { let _ = bp_turn_of(s, mut d, w, h, px, 5) }
+
+/// A 3x3 or 5x5 kernel: the weights `k` over `scale`, plus `offset`. The border stays as it was. The kernel's first row meets the row below, as in Pillow.
+/// `solid`: the fourth byte of each pixel is 255. `ring` is scratch that starts on a page. `nil` is 0, as in bp_blur.
+@export("bp_kernel")
+pub fn bp_kernel(s: [u8], mut d: [u8], w: u64, h: u64, px: u64, k: [f32], scale: f32, offset: f32, solid: bool, mut ring: [u8], nil: u64) -> i32 {
+    let n: u64 = if k.len() == 9 { 3 } else if k.len() == 25 { 5 } else { return -1 }
+    if (px != 1 && px != 4) || w == 0 || h == 0 || s.len() != w * h * px || d.len() != s.len() { return -1 }
+    if w < n || h < n { copy(mut d, s); return 1 }
+    let c = n / 2; let row = w * px; let end = h - c
+    for y in 0..c { copy(mut d[y * row..(y + 1) * row], s[y * row..(y + 1) * row]); copy(mut d[(end + y) * row..(end + y + 1) * row], s[(end + y) * row..(end + y + 1) * row]) }
+    let parts = [0.0f32; 25]; for j in 0..n * n { parts[j] = k[j] / scale }
+    // Weights like 4.5 are whole numbers once they are doubled, together with the scale.
+    let done = false; let up = 1.0f32; while !done && up < 32.0f32 && row - 2 * c * px >= 64 { let more = [0.0f32; 25]; for j in 0..n * n { more[j] = k[j] * up }; done = by_whole(s, mut d, w, h, px, more[0..n * n], scale * up, offset, solid, mut ring, nil); up *= 2.0f32 }
+    for y in c..end {
+        let a = y * row; let b = a + row - c * px
+        copy(mut d[a..a + c * px], s[a..a + c * px]); copy(mut d[b..b + c * px], s[b..b + c * px])
+        if !done { by_floats(s, mut d[a..a + row], y, c * px, row - c * px, row, px, parts[0..n * n], n, offset + 0.5f32) }
+        if solid && !done { for x in c..w - c { d[a + x * 4 + 3] = 255 } }
+    }
+    1
+}
+fn already(k: [i32], v: i32) -> bool { for u in k { if u == v { return true } }; false }
+/// How many weights on the edge of a square, `size` wide and `from` in from the corner, are `v`.
+fn of_these(k: [i32], v: i32, from: u64, size: u64) -> u64 {
+    if v == 0 { return 0 }
+    let n = from * 2 + size; let count: u64 = 0
+    for y in 0..size { for x in 0..size { if (y == 0 || x == 0 || y == size - 1 || x == size - 1) && k[(from + y) * n + from + x] == v { count += 1 } } }
+    count
+}
+fn whole(v: f32) -> bool { v >= -32767.0f32 && v <= 32767.0f32 && v == v.floor() }
+@inline(always)
+fn put_all(v: [simd<i16, 16>; 4], mut d: [u8]) { for g in 0..4u64 { v[g].store(mut d, g * 32) } }
+/// A kernel of whole numbers in 16 bits, as Pillow's own are. False if the weights are not like that.
+@overflow(wrap)
+fn by_whole(s: [u8], mut d: [u8], w: u64, h: u64, px: u64, k: [f32], scale: f32, offset: f32, solid: bool, mut ring: [u8], nil: u64) -> bool {
+    if !whole(scale) || scale < 1.0f32 || !whole(offset * scale) || !whole(offset) { return false }
+    let by = scale.to_i32(); let add = (offset * scale).to_i32() + by / 2; let high = add.to_i64(); let low = high; let n: u64 = if k.len() == 9 { 3 } else { 5 }
+    // Squares of equal weights come first: `wide` for all of 5 x 5, `near` for the middle 3 x 3, both added up from sums of columns. Then the pixels
+    // that still count, those with the same weight together.
+    let taps: Vec<u64> = []; let sets: Vec<i32> = []; let ends: Vec<u64> = []; let row = w * px; let c = n / 2; let left = [0i32; 25]; let wide: i32 = 0; let near: i32 = 0
+    for a in 0..k.len() { if !whole(k[a]) { return false }; left[a] = k[a].to_i32() }
+    if n == 5 && of_these(left[0..25], left[0], 0, 5) >= 12 { wide = left[0]; for a in 0..25 { left[a] = left[a] - wide } }
+    { let from = c - 1; near = left[from * n + from]; if of_these(left[0..n * n], near, from, 3) < 6 { near = 0 } else { for a in 0..9 { let q = (from + a / 3) * n + from + a % 3; left[q] = left[q] - near } } }
+    for a in 0..k.len() {
+        let u = k[a].to_i32(); if u > 0 { high += u.to_i64() * 255 } else { low += u.to_i64() * 255 }
+        let v = left[a]; if v == 0 || already(left[0..a], v) { continue }
+        for b in a..k.len() { if left[b] == v { taps.push(b) } }
+        sets.push(v); ends.push(taps.len())
+    }
+    if high > 32767 || low < -32768 { return false }
+    // Division by a multiplication: right for every sum below 32,768.
+    let shift: i64 = 0; while (1i64 << shift) < by.to_i64() { shift += 1 }
+    let power = (1i64 << shift) == by.to_i64(); let much = ((1i64 << (15 + shift)) + by.to_i64() - 1) / by.to_i64(); let after = (if power { shift } else if shift > 0 { shift - 1 } else { 0 }).to_u16()
+    // Exactly halfway between two levels, Pillow's rounding errors decide, unless `scale` is a power of two. Those are done again its way.
+    let ties = !power && by % 2 == 0; let parts = [0.0f32; 25]; for j in 0..n * n { parts[j] = k[j] / scale }
+    let first = c * px; let last = row - c * px; let strip: u64 = 3968; let size = (strip + 2 * first) * 2 + 32
+    // Addresses 4,096 apart look alike to a processor that reads just after writing, so each buffer starts a little further into its page than the ones it is written to.
+    let apart = (size + 4095) / 4096 * 4096 + 128; if ring.len() < (n + 2) * apart { return false }; let t = [0u8; 144]; for j in 0..4u64 { std.simd.u16x16.splat(much.to_u16()).store(mut t, j * 32) }
+    let at: Vec<u64> = Vec.filled(taps.len(), 0u64);
+    let times: Vec<f32> = []; let which = [0u32; 25]
+    if ties { for j in 0..n * n {
+        let old = j; for g in 0..j { if parts[g] == parts[j] { old = g; break } }
+        if old < j { which[j] = which[old] } else { which[j] = times.len().to_u32(); for v in 0..256u32 { times.push(v.to_f32() * parts[j]) } }
+    } }
+    // A copy for each pixel size and kernel size, since these decide how the inner loops unroll.
+    if n == 3 { if px == 4 { if ties { strips(s, mut d, w, h, 4, 3, 0, near, true, power, taps, sets, ends, mut at, t, add, by, after, solid, parts, times, which, offset, apart, size, mut ring, nil) } else { strips(s, mut d, w, h, 4, 3, 0, near, false, power, taps, sets, ends, mut at, t, add, by, after, solid, parts, times, which, offset, apart, size, mut ring, nil) } } else if ties { strips(s, mut d, w, h, 1, 3, 0, near, true, power, taps, sets, ends, mut at, t, add, by, after, solid, parts, times, which, offset, apart, size, mut ring, nil) } else { strips(s, mut d, w, h, 1, 3, 0, near, false, power, taps, sets, ends, mut at, t, add, by, after, solid, parts, times, which, offset, apart, size, mut ring, nil) } }
+    else if wide != 0 { if px == 4 { if ties { strips(s, mut d, w, h, 4, 5, wide, near, true, power, taps, sets, ends, mut at, t, add, by, after, solid, parts, times, which, offset, apart, size, mut ring, nil) } else { strips(s, mut d, w, h, 4, 5, wide, near, false, power, taps, sets, ends, mut at, t, add, by, after, solid, parts, times, which, offset, apart, size, mut ring, nil) } } else if ties { strips(s, mut d, w, h, 1, 5, wide, near, true, power, taps, sets, ends, mut at, t, add, by, after, solid, parts, times, which, offset, apart, size, mut ring, nil) } else { strips(s, mut d, w, h, 1, 5, wide, near, false, power, taps, sets, ends, mut at, t, add, by, after, solid, parts, times, which, offset, apart, size, mut ring, nil) } }
+    else if px == 4 { strips(s, mut d, w, h, 4, 5, 0, near, ties, power, taps, sets, ends, mut at, t, add, by, after, solid, parts, times, which, offset, apart, size, mut ring, nil) } else { strips(s, mut d, w, h, 1, 5, 0, near, ties, power, taps, sets, ends, mut at, t, add, by, after, solid, parts, times, which, offset, apart, size, mut ring, nil) }
+    true
+}
+@inline(always)
+@overflow(wrap)
+fn strips(s: [u8], mut d: [u8], w: u64, h: u64, px: u64, n: u64, wide: i32, near: i32, ties: bool, power: bool, taps: [u64], sets: [i32], ends: [u64], mut at: [u64], t: [u8; 144], add: i32, by: i32, after: u16, solid: bool, parts: [f32; 25], times: [f32], which: [u32; 25], offset: f32, apart: u64, size: u64, mut ring: [u8], nil: u64) {
+    let row = w * px; let c = n / 2; let first = c * px; let last = row - c * px; let strip: u64 = 3968; let from = first; let done: u64 = 0; let z = nil
+    let more = i16s(add); let zero = i16s(0); let step = i16s(by); let found = [0u8; 64]; let list = [0u64; 512]
+    let fill = if solid { u_b(std.simd.u32x8.splat(0xff000000u32)) } else { bzero() }
+    // In strips, so that the rows in hand stay close by.
+    while from < last {
+        let wideness = if last - from < 2 * strip && last - from > strip { (last - from) / 2 } else { std.num.min<u64>(strip, last - from) }; let span = wideness + 2 * first; done = 0
+        for y in c..h - c {
+            while done <= y + c {
+                let q = s[done * row + from - first..][..span]; let i: u64 = 0; let to = (2 + done % n) * apart
+                while i + 64 <= span {
+                    let u = q[i..i + 64]; let v = [zero, zero, zero, zero]; for g in 0..4u64 { v[g] = std.simd.i16x16.widen_u8(std.simd.u8x16.load(u, g * 16)) }
+                    put_all(v, mut ring[to + i * 2..to + i * 2 + 128]); i += 64
+                }
+                while i + 16 <= span { std.simd.i16x16.widen_u8(std.simd.u8x16.load(q, i)).store(mut ring, to + i * 2); i += 16 }
+                while i < span { put16(mut ring, to / 2 + i, q[i].to_u16()); i += 1 }
+                done += 1
+            }
+            for j in 0..taps.len() { at[j] = (2 + (y + c - taps[j] / n) % n) * apart + (taps[j] % n) * px * 2 }
+            if near != 0 || wide != 0 {
+                let r = [(2 + (y - 1) % n) * apart, (2 + y % n) * apart, (2 + (y + 1) % n) * apart, (2 + (y - c) % n) * apart, (2 + (y + c) % n) * apart]; let i: u64 = 0
+                while i < size {
+                    // 128 bytes at a time, so that each slice is checked once.
+                    if i + 128 > size { i = size - 128 }
+                    let v = [zero, zero, zero, zero]
+                    { let q = ring[r[0] + i..][..128]; for g in 0..4u64 { v[g] = std.simd.i16x16.load(q, g * 32) } }
+                    { let q = ring[r[1] + i..][..128]; for g in 0..4u64 { v[g] = v[g] + std.simd.i16x16.load(q, g * 32) } }
+                    { let q = ring[r[2] + i..][..128]; for g in 0..4u64 { v[g] = v[g] + std.simd.i16x16.load(q, g * 32) } }
+                    put_all(v, mut ring[i..i + 128])
+                    if wide != 0 {
+                        { let q = ring[r[3] + i..][..128]; for g in 0..4u64 { v[g] = v[g] + std.simd.i16x16.load(q, g * 32) } }
+                        { let q = ring[r[4] + i..][..128]; for g in 0..4u64 { v[g] = v[g] + std.simd.i16x16.load(q, g * 32) } }
+                        put_all(v, mut ring[apart + i..apart + i + 128])
+                    }
+                    i += 128
+                }
+            }
+            let i: u64 = 0; let out = y * row + from; let count: u64 = 0
+            while i < wideness {
+                if i + 64 > wideness { i = wideness - 64 }
+                z = (z * 3) & 15; let m = t[z..z + 128]; let sum = [more, more, more, more]; let j: u64 = 0; let q0 = i * 2
+                if wide != 0 { let v = i16s(wide); let u = ring[apart + q0..][..128 + 8 * px]; for g in 0..4u64 { let q = g * 32; sum[g] = sum[g] + v * (std.simd.i16x16.load(u, q) + std.simd.i16x16.load(u, q + 2 * px) + std.simd.i16x16.load(u, q + 4 * px) + std.simd.i16x16.load(u, q + 6 * px) + std.simd.i16x16.load(u, q + 8 * px)) } }
+                if near != 0 { let v = i16s(near); let u = ring[q0 + (c - 1) * px * 2..][..128 + 4 * px]; for g in 0..4u64 { let q = g * 32; sum[g] = sum[g] + v * (std.simd.i16x16.load(u, q) + std.simd.i16x16.load(u, q + 2 * px) + std.simd.i16x16.load(u, q + 4 * px)) } }
+                for g in 0..sets.len() {
+                    let part = [zero, zero, zero, zero]
+                    while j < ends[g] { let u = ring[at[j] + q0..][..128]; for o in 0..4u64 { part[o] = part[o] + std.simd.i16x16.load(u, o * 32) }; j += 1 }
+                    let v = i16s(sets[g]); for o in 0..4u64 { sum[o] = sum[o] + part[o] * v }
+                }
+                let level = [zero, zero, zero, zero]
+                for g in 0..4u64 { sum[g] = std.simd.i16x16.max(sum[g], zero); level[g] = if power { shr16(sum[g], after) } else { shr16(mulhiu(sum[g], std.simd.i16x16.load(m, g * 32)), after) } }
+                (cross(packus(level[0], level[1])) | fill).store(mut d, out + i); (cross(packus(level[2], level[3])) | fill).store(mut d, out + i + 32)
+                if ties {
+                    let u = b_u(packus(whole_part(sum[0], level[0], step), whole_part(sum[1], level[1], step))); let v = b_u(packus(whole_part(sum[2], level[2], step), whole_part(sum[3], level[3], step)))
+                    if (u | v).to_array() != [0u32; 8] {
+                        cross(u_b(u)).store(mut found, 0); cross(u_b(v)).store(mut found, 32)
+                        let many: u64 = 0; for g in 0..8u64 { many += std.bytes.load_u64_le(found, g * 8).popcount() }
+                        if many > 8 { by_floats(s, mut d[y * row..(y + 1) * row], y, from + i, from + i + 64, row, px, parts[0..n * n], n, offset + 0.5f32) }
+                        else { for g in 0..8u64 { let bits = std.bytes.load_u64_le(found, g * 8); while bits != 0 { list[count & 511] = i + g * 8 + bits.trailing_zeros() / 8; count += 1; bits &= bits - 1 } } }
+                    }
+                }
+                i += 64
+            }
+            for g in 0..count { let p = list[g]; d[out + p] = one_float(s, (y - c) * row + from - first + p, row, px, times, which, n, offset + 0.5f32) }
+            if ties && solid { let x = 3 + (4 - from % 4) % 4; while x < wideness { d[out + x] = 255; x += 4 } }
+        }
+        from += wideness
+    }
+}
+/// A one where `a` is exactly `q` times `by`, for q from 1 to 255.
+@inline(always)
+@overflow(wrap)
+fn whole_part(a: simd<i16, 16>, q: simd<i16, 16>, by: simd<i16, 16>) -> simd<i16, 16> {
+    let one = std.simd.u16x16.splat(1u16)
+    w_s(std.simd.u16x16.sat_sub(one, s_w((a ^ (q * by)) | shr16(q, 8))) & std.simd.u16x16.sat_sub(one, std.simd.u16x16.sat_sub(one, s_w(q))))
+}
+/// One value the way Pillow adds it up; `at` is its window's first pixel. The kernel's first row meets the window's last.
+/// `times` holds every byte times each different weight, and `which` where the table for each weight starts.
+@inline(always)
+fn one_float(s: [u8], at: u64, row: u64, px: u64, times: [f32], which: [u32; 25], n: u64, start: f32) -> u8 {
+    let sum = start; let far = (n - 1) * px + 1
+    for j in 0..n {
+        let q = s[at + (n - 1 - j) * row..][..far]
+        let line = times[which[j * n].to_u64() + q[0].to_u64()] + times[which[j * n + 1].to_u64() + q[px].to_u64()] + times[which[j * n + 2].to_u64() + q[2 * px].to_u64()]
+        if n == 5 { line = line + times[which[j * n + 3].to_u64() + q[3 * px].to_u64()] + times[which[j * n + 4].to_u64() + q[4 * px].to_u64()] }
+        sum += line
+    }
+    (if sum < 0.0f32 { 0.0f32 } else if sum > 255.0f32 { 255.0f32 } else { sum }).to_u8()
+}
+/// Values from..to of row `y`, the way Pillow adds them up. `start` includes the half for rounding.
+fn by_floats(s: [u8], mut d: [u8], y: u64, from: u64, to: u64, row: u64, px: u64, k: [f32], n: u64, start: f32) {
+    let c = n / 2; let i = from
+    let zero = std.simd.f32x8.splat(0.0f32); let top = std.simd.f32x8.splat(255.0f32); let ones = blur_one(); let lo = blur_lo(); let hi = blur_hi(); let z: u8 = 255
+    let p0 = std.simd.u8x16.from_array([0, 4, 8, 12, z, z, z, z, z, z, z, z, z, z, z, z]); let p1 = std.simd.u8x16.from_array([z, z, z, z, 0, 4, 8, 12, z, z, z, z, z, z, z, z])
+    let p2 = std.simd.u8x16.from_array([z, z, z, z, z, z, z, z, 0, 4, 8, 12, z, z, z, z]); let p3 = std.simd.u8x16.from_array([z, z, z, z, z, z, z, z, z, z, z, z, 0, 4, 8, 12]); let t = [0u8; 64]
+    while i < to {
+        if i + 16 <= to {
+            let s0 = std.simd.f32x8.splat(start); let s1 = s0
+            for j in 0..n {
+                let at = (y + c - j) * row + i - c * px
+                let v = std.simd.u8x16.load(s, at); let k0 = std.simd.f32x8.splat(k[j * n])
+                let l0 = std.simd.i32x8.to_f32(eight(v, lo, ones)) * k0; let l1 = std.simd.i32x8.to_f32(eight(v, hi, ones)) * k0
+                for q in 1..n {
+                    let u = std.simd.u8x16.load(s, at + q * px); let kq = std.simd.f32x8.splat(k[j * n + q])
+                    l0 = l0 + std.simd.i32x8.to_f32(eight(u, lo, ones)) * kq; l1 = l1 + std.simd.i32x8.to_f32(eight(u, hi, ones)) * kq
+                }
+                s0 = s0 + l0; s1 = s1 + l1
+            }
+            std.simd.f32x8.to_i32(std.simd.f32x8.min(std.simd.f32x8.max(s0, zero), top)).store(mut t, 0)
+            std.simd.f32x8.to_i32(std.simd.f32x8.min(std.simd.f32x8.max(s1, zero), top)).store(mut t, 32)
+            narrow(t, p0, p1, p2, p3).store(mut d, i)
+            i += 16; continue
+        }
+        let ss = start
+        for j in 0..n {
+            let at = (y + c - j) * row + i - c * px
+            let line = s[at].to_f32() * k[j * n]
+            for q in 1..n { line += s[at + q * px].to_f32() * k[j * n + q] }
+            ss += line
+        }
+        d[i] = (if ss < 0.0f32 { 0.0f32 } else if ss > 255.0f32 { 255.0f32 } else { ss }).to_u8()
+        i += 1
+    }
+}

@@ -1,0 +1,368 @@
+/// Turning, slanting and scaling by a formula. Where all of a filter's pixels lie inside the picture, eight results are worked out at a
+/// time in single precision, and cut to whole levels at the end, as Pillow cuts. A result so close to a whole level that Pillow's double
+/// precision might fall on the other side is worked out again alone, the way Pillow does it. So is each pixel along the edges, with the nearest
+/// pixel standing in for what lies outside.
+namespace bpil
+
+
+/// Output pixel (x, y) comes from input (a0 x + a1 y + a2, a3 x + a4 y + a5). `filter`: 0 nearest, 2 bilinear, 3 bicubic. Outside is `ink`. `solid`: the fourth byte of each pixel is 255.
+@export("bp_affine")
+pub fn bp_affine(s: [u8], sw: i32, sh: i32, mut d: [u8], dw: i32, dh: i32, px: u64, m: [f64], filter: i32, ink: u32, solid: bool) -> i32 {
+    if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || px == 0 || px > 4 || m.len() != 6 { return -1 }
+    if s.len() != sw.to_u64() * sh.to_u64() * px || d.len() != dw.to_u64() * dh.to_u64() * px { return -1 }
+    let dws = dw.to_u64(); let row = dws * px
+    if filter == 0 && m[1] == 0.0 && m[3] == 0.0 {
+        // Positions add up step by step, as Pillow's do, so rounding falls the same way.
+        let cols: Vec<i64> = Vec.with_capacity<i64>(dws)
+        let v = m[2] + m[0] * 0.5
+        for _ in 0..dw { cols.push(if v < 0.0 || v >= sw.to_f64() { -1i64 } else { v.to_i64() }); v += m[0] }
+        v = m[5] + m[4] * 0.5
+        for y in 0..dh.to_u64() {
+            blank(mut d[y * row..(y + 1) * row], px, ink)
+            if v >= 0.0 && v < sh.to_f64() {
+                let r = v.to_u64() * sw.to_u64()
+                for x in 0..dws {
+                    let c = cols[x]
+                    if c < 0 { continue }
+                    let i = (r + c.to_u64()) * px; let o = (y * dws + x) * px
+                    if px == 4 { std.bytes.store_u32_le_slice(mut d, o, std.bytes.load_u32_le(s, i)) } else { for k in 0..px { d[o + k] = s[i + k] } }
+                }
+            }
+            v += m[4]
+        }
+        return 1
+    }
+    let a = [fix(m[0]), fix(m[1]), fix(m[2] + m[0] * 0.5 + m[1] * 0.5), fix(m[3]), fix(m[4]), fix(m[5] + m[3] * 0.5 + m[4] * 0.5)]
+    let one = 65536.0
+    // The same numbers as fractions; nearest goes by the rounded ones throughout.
+    let p = if filter == 0 { [a[0].to_f64() / one, a[1].to_f64() / one, a[2].to_f64() / one, a[3].to_f64() / one, a[4].to_f64() / one, a[5].to_f64() / one] }
+        else { [m[0], m[1], m[2] + m[0] * 0.5 + m[1] * 0.5, m[3], m[4], m[5] + m[3] * 0.5 + m[4] * 0.5] }
+    let order = orders()
+    let quick = (px == 1 || px == 4) && s.len() < 2000000000 && !(p[0] > 15.0 || p[0] < -15.0 || p[3] > 15.0 || p[3] < -15.0)
+    // How much must lie around a position: to the left and above, to the right and below.
+    let before = if filter == 0 { 0.0 } else if filter == 2 { 0.5 } else { 1.5 }
+    let right = if filter == 0 { 0.0 } else if filter == 3 { 2.5 } else if px == 4 { 3.5 } else { 1.5 }; let below = if filter == 0 { 0.0 } else if filter == 2 { 1.5 } else { 2.5 }
+    let top: u64 = 0; let h = dh.to_u64()
+    while top < h {
+        let end = std.num.min<u64>(top + 64, h); let from = [0u64; 64]; let to = [0u64; 64]
+        for y in top..end {
+            let fy = y.to_f64(); let bx = p[1] * fy + p[2]; let by = p[4] * fy + p[5]
+            // The stretch that may touch the picture at all, then the stretch well inside.
+            let (o0, o1) = meet(reach(bx, p[0], -0.01, sw.to_f64() + 0.01, dws), reach(by, p[3], -0.01, sh.to_f64() + 0.01, dws))
+            let at = y * row
+            blank(mut d[at..at + o0 * px], px, ink); blank(mut d[at + o1 * px..at + row], px, ink)
+            let (i0, i1) = if quick { meet(reach(bx, p[0], before + 0.01, sw.to_f64() - right - 0.01, dws), reach(by, p[3], before + 0.01, sh.to_f64() - below - 0.01, dws)) } else { (o0, o0) }
+            if i1 < i0 + 8 { i0 = o0; i1 = o0 }
+            singly(s, sw, sh, mut d[at..at + row], px, m, a, filter, ink, y.to_i32(), o0, i0); singly(s, sw, sh, mut d[at..at + row], px, m, a, filter, ink, y.to_i32(), i1, o1)
+            from[y - top] = i0; to[y - top] = i1
+        }
+        // Tiles of 64 by 64, so that neighboring rows find the source still at hand.
+        let x: u64 = 0
+        while quick && x < dws {
+            let xe = std.num.min<u64>(x + 64, dws)
+            for y in top..end {
+                let x0 = std.num.max<u64>(from[y - top], x); let x1 = std.num.min<u64>(to[y - top], xe)
+                if x1 <= x0 { continue }
+                if x1 - x0 < 8 { if x0 == from[y - top] { x1 = x0 + 8 } else { x0 = x1 - 8 } }
+                let o0 = y * row + x0 * px; let o1 = y * row + x1 * px
+                if filter == 0 {
+                    let ax = a[2] + a[1] * y.to_i64() + a[0] * x0.to_i64(); let ay = a[5] + a[4] * y.to_i64() + a[3] * x0.to_i64()
+                    let at = ((ay >> 16) * sw.to_i64() + (ax >> 16)) * px.to_i64()
+                    let run = Run { at: at.to_i32(), x: (ax & 65535).to_i32(), y: (ay & 65535).to_i32(), dx: a[0].to_i32(), dy: a[3].to_i32(), row: sw * px.to_i32() }
+                    if px == 4 { near4(s, mut d[o0..o1], run) } else { near1(s, mut d[o0..o1], run) }
+                } else {
+                    let ax = p[0] * x0.to_f64() + (p[1] * y.to_f64() + p[2]) - 0.5; let ay = p[3] * x0.to_f64() + (p[4] * y.to_f64() + p[5]) - 0.5; let big = 4294967296.0; let sure = is_whole(ax * big) && is_whole(ay * big) && is_whole(p[0] * big) && is_whole(p[3] * big)
+                    let run = Fine { x: (ax * big).floor().to_i64(), y: (ay * big).floor().to_i64(), dx: (p[0] * big + 0.5).floor().to_i64(), dy: (p[3] * big + 0.5).floor().to_i64(), row: sw * px.to_i32(), sure, solid }
+                    let left = if filter == 2 { if px == 4 { linear4(s, mut d[o0..o1], run, order) } else { linear1(s, mut d[o0..o1], run) } } else if px == 4 { cubic4(s, mut d[o0..o1], run, order) } else { cubic1(s, mut d[o0..o1], run) }
+                    // What came out too close to a whole level is worked out again as Pillow does.
+                    for n in 0..64u64 { if (left >> n) & 1 != 0 { singly(s, sw, sh, mut d[y * row..(y + 1) * row], px, m, a, filter, ink, y.to_i32(), x0 + n, x0 + n + 1) } }
+                }
+            }
+            x += 64
+        }
+        top += 64
+    }
+    1
+}
+/// Every pixel in one color.
+@export("bp_fill")
+pub fn bp_fill(mut d: [u8], px: u64, ink: u32) -> i32 { if px == 0 || px > 4 || d.len() % px != 0 { return -1 }; blank(mut d, px, ink); 1 }
+fn blank(mut d: [u8], px: u64, ink: u32) {
+    if d.len() == 0 { return }
+    let c = [(ink & 255).to_u8(), ((ink >> 8) & 255).to_u8(), ((ink >> 16) & 255).to_u8(), (ink >> 24).to_u8()]
+    if px == 4 { fill4(mut d, std.simd.u32x8.splat(ink)) } else if px == 1 { fill1(mut d, c[0]) } else { for i in 0..d.len() { d[i] = c[i % px] } }
+}
+/// Where `b + a x` is at least `low` and below `high`, for whole x from 0 to n.
+fn reach(b: f64, a: f64, low: f64, high: f64, n: u64) -> (u64, u64) {
+    if a > -0.0000000001 && a < 0.0000000001 { return if b >= low && b < high { (0u64, n) } else { (0u64, 0u64) } }
+    let u = (low - b) / a; let v = (high - b) / a
+    let from = if a > 0.0 { u } else { v }; let to = if a > 0.0 { v } else { u }
+    (whole_in(from, n), whole_in(to, n))
+}
+fn whole_in(v: f64, n: u64) -> u64 { if !(v > 0.0) { 0u64 } else if v >= n.to_f64() { n } else { v.ceil().to_u64() } }
+fn meet(a: (u64, u64), b: (u64, u64)) -> (u64, u64) {
+    let (a0, a1) = a; let (b0, b1) = b
+    let from = std.num.max<u64>(a0, b0); let to = std.num.min<u64>(a1, b1)
+    if to > from { (from, to) } else { (0u64, 0u64) }
+}
+/// A stretch of one row: where in the source its first pixel starts, how far past that pixel's corner it lies and the step to the next,
+/// in 65,536ths of a pixel, and the bytes from one source row to the next.
+@derive(Copy)
+struct Run { at: i32, x: i32, y: i32, dx: i32, dy: i32, row: i32 }
+
+@inline(always) @overflow(wrap)
+fn steps(v: i32, by: i32) -> simd<i32, 8> { std.simd.i32x8.from_array([v, v + by, v + by * 2, v + by * 3, v + by * 4, v + by * 5, v + by * 6, v + by * 7]) }
+@inline(always) @overflow(wrap)
+fn placed(x: simd<i32, 8>, y: simd<i32, 8>, at: i32, px: i32, row: i32) -> [i32; 8] { (y * std.simd.i32x8.splat(row) + x * std.simd.i32x8.splat(px) + std.simd.i32x8.splat(at)).to_array() }
+@inline(never) @overflow(wrap)
+fn near4(s: [u8], mut d: [u8], r: Run) {
+    let n = d.len() / 4; let i: u64 = 0
+    while i < n {
+        if i + 8 > n { i = n - 8 }
+        let k = i.to_i32(); let at = placed(steps(r.x + r.dx * k, r.dx) >> 16, steps(r.y + r.dy * k, r.dy) >> 16, r.at, 4, r.row)
+        let v = [0u32; 8]
+        for j in 0..8u64 { v[j] = std.bytes.load_u32_le(s, at[j].to_u64()) }
+        std.simd.u32x8.from_array(v).store(mut d, i * 4)
+        i += 8
+    }
+}
+@inline(never) @overflow(wrap)
+fn near1(s: [u8], mut d: [u8], r: Run) {
+    let n = d.len(); let i: u64 = 0
+    while i < n {
+        if i + 8 > n { i = n - 8 }
+        let k = i.to_i32(); let at = placed(steps(r.x + r.dx * k, r.dx) >> 16, steps(r.y + r.dy * k, r.dy) >> 16, r.at, 1, r.row)
+        for j in 0..8u64 { d[i + j] = s[at[j].to_u64()] }
+        i += 8
+    }
+}
+@inline(always)
+fn two_rows(s: [u8], a: u64, b: u64) -> simd<u8, 32> { join(std.simd.u8x16.load(s, a), std.simd.u8x16.load(s, b)) }
+
+/// A stretch of one row for the smooth filters: the position of its first pixel and the step to the next, in 2^32ths of a pixel.
+/// `sure`: nothing was rounded in these. `solid`: the fourth byte needs no thought.
+@derive(Copy)
+struct Fine { x: i64, y: i64, dx: i64, dy: i64, row: i32, sure: bool, solid: bool }
+/// Eight positions from pixel `k` on, along one direction: the whole pixel of the first, and all eight counted from there in 2^24ths.
+@inline(always) @overflow(wrap)
+fn eight_along(v: i64, by: i64, k: i64, steps: simd<i32, 8>) -> (i64, simd<i32, 8>) { let a = v + by * k; (a >> 32, std.simd.i32x8.splat(((a >> 8) & 16777215).to_i32()) + steps) }
+@inline(always) @overflow(wrap)
+fn steps24(by: i64) -> simd<i32, 8> { steps(0, ((by + 128) >> 8).to_i32()) }
+fn is_whole(v: f64) -> bool { v == v.floor() }
+/// Which of eight positions are so close to a whole pixel that rounding may have put them on the wrong side of it.
+@inline(always) @overflow(wrap)
+fn on_edge(x: simd<i32, 8>, y: simd<i32, 8>, sure: bool) -> u64 {
+    if sure { return 0 }
+    let m = std.simd.i32x8.splat(16777215); let near = std.simd.i32x8.splat(8); let two = std.simd.i32x8.splat(16)
+    (std.simd.boolx8.bitmask(((x + near) & m) < two) | std.simd.boolx8.bitmask(((y + near) & m) < two)).to_u64()
+}
+/// How far past their pixels eight positions lie.
+@inline(always)
+fn beyond(v: simd<i32, 8>) -> simd<f32, 8> { std.simd.i32x8.to_f32(v & std.simd.i32x8.splat(16777215)) * std.simd.f32x8.splat(0.000000059604644775390625f32) }
+/// Orders of bytes for each half of a vector: number 0, 1, 2 or 3 four times, then the bytes of pixel 0 and of pixel 1 as 32-bit numbers, and those of pixels 0 and 1, and 2 and 3, as pairs of 16-bit numbers. Hidden from the compiler, which would rewrite them.
+fn orders() -> [simd<u8, 32>; 8] {
+    let r = [bzero(); 8]
+    for k in 0..8u64 { let t = [0u8; 32]; for i in 0..32u64 { t[i] = if k < 4 { (k * 4 + i % 4).to_u8() } else if k < 6 { if i % 4 == 0 { ((k - 4) * 4 + i % 16 / 4).to_u8() } else { 255 } } else if i % 2 == 0 { ((k - 6) * 8 + i % 16 / 4 + i % 4 * 2).to_u8() } else { 255 } }; let any = (31u64).black_box(); t[any % 32] = t[any % 32].black_box(); r[k] = std.simd.u8x32.load(t, 0) }
+    r
+}
+/// Number `j` of each half, four times.
+@inline(always)
+fn four_of(v: simd<f32, 8>, order: simd<u8, 32>) -> simd<f32, 8> { let t = [0u8; 32]; std.simd.u8x32.swizzle(i_b(f_i(v)), order).store(mut t, 0); std.simd.f32x8.load(t, 0) }
+/// Whole levels, from below. `other` is what comes out when the value is a little smaller: where the two differ, the value may be wrong.
+@inline(always)
+@overflow(wrap)
+fn cut_at(v: simd<f32, 8>, shift: f32) -> simd<i32, 8> { f_i((v + std.simd.f32x8.splat(shift - 0.5f32)) + std.simd.f32x8.splat(12582912.0f32)) - std.simd.i32x8.splat(1262485504) }
+/// One pixel of each half of four-byte pixels as fractions.
+@inline(always)
+fn pixel_of(v: simd<u8, 32>, order: simd<u8, 32>) -> simd<f32, 8> { std.simd.i32x8.to_f32(b_i(std.simd.u8x32.swizzle(v, order))) }
+@inline(always)
+fn part_way(a: simd<f32, 8>, b: simd<f32, 8>, t: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.fma(b - a, t, a) }
+
+/// How near to a whole level is too near: more than single precision can be off, with the positions rounded as they are.
+const LINEAR_NEAR: f32 = 0.0004f32
+const CUBIC_NEAR: f32 = 0.002f32
+
+/// Bilinear, up to 64 pixels. A set bit in the result means that this pixel is too close to call.
+@inline(never) @overflow(wrap)
+fn linear4(s: [u8], mut d: [u8], r: Fine, m: [simd<u8, 32>; 8]) -> u64 {
+    let n = d.len() / 4; let i: u64 = 0; let row = r.row.to_u64(); let left: u64 = 0; let flat = false; let sx = steps24(r.dx); let sy = steps24(r.dy)
+    while i < n {
+        if i + 8 > n { i = n - 8 }
+        let (ix, x) = eight_along(r.x, r.dx, i.to_i64(), sx); let (iy, y) = eight_along(r.y, r.dy, i.to_i64(), sy); let first = (iy * r.row.to_i64() + ix * 4).to_i32()
+        let at = placed(x >> 24, y >> 24, first, 4, r.row);
+        // After a stretch in one color, look first whether it goes on.
+        if flat && on_edge(x, y, r.sure) == 0 {
+            let c = [0u32; 8]; let all: u32 = 0
+            for j in 0..8u64 { c[j] = std.bytes.load_u32_le(s, at[j].to_u64()); all = all | unlike2(s, at[j].to_u64(), row) }
+            if all == 0 { std.simd.u32x8.from_array(c).store(mut d, i * 4); i += 8; continue }
+        }
+        flat = false
+        let tx = beyond(x); let ty = beyond(y); let o = [std.simd.i32x8.splat(0); 4]; let e = o; let any = o[0]; let m4 = m[4]; let m5 = m[5]; let seen = looked_at(r.solid)
+        for j in 0..4u64 { // pixels j and j + 4, so that packing leaves all eight in order
+            let a = at[j].to_u64(); let b = at[j + 4].to_u64(); let p = two_rows(s, a, b); let q = two_rows(s, a + row, b + row); let u = four_of(tx, m[j])
+            let v = part_way(part_way(pixel_of(p, m4), pixel_of(p, m5), u), part_way(pixel_of(q, m4), pixel_of(q, m5), u), four_of(ty, m[j]))
+            o[j] = cut_at(v, LINEAR_NEAR); e[j] = (o[j] ^ cut_at(v, 0.0f32 - LINEAR_NEAR)) & seen; any = any | e[j]
+        }
+        packus(packs(o[0], o[1]), packs(o[2], o[3])).store(mut d, i * 4)
+        if std.simd.boolx8.bitmask(any == std.simd.i32x8.splat(0)) != 255 {
+            let edge = on_edge(x, y, r.sure); let all: u32 = 0
+            for j in 0..8u64 {
+                if (edge >> j) & 1 != 0 { left |= 1u64 << (i + j); continue }
+                // A channel that is the same all around keeps its value, whatever the weights.
+                let t = unlike2(s, at[j].to_u64(), row); all = all | t
+                if t != 0 && doubt(e[j % 4], j / 4, t) { left |= 1u64 << (i + j) }
+            }
+            flat = all == 0 && edge == 0
+        }
+        i += 8
+    }
+    left
+}
+@inline(always)
+fn looked_at(solid: bool) -> simd<i32, 8> { let a = if solid { 0i32 } else { -1i32 }; std.simd.i32x8.from_array([-1, -1, -1, a, -1, -1, -1, a]) }
+/// Whether one of the four numbers in this half is not 0 while its byte in `t` isn't either.
+@inline(always)
+fn doubt(e: simd<i32, 8>, half: u64, t: u32) -> bool { let v = e.to_array(); let r = false; for c in 0..4u64 { if v[half * 4 + c] != 0 && (t >> (c * 8).to_u32()) & 255 != 0 { r = true } }; r }
+@inline(never) @overflow(wrap)
+fn linear1(s: [u8], mut d: [u8], r: Fine) -> u64 {
+    let n = d.len(); let i: u64 = 0; let row = r.row.to_u64(); let low = std.simd.i32x8.splat(255); let left: u64 = 0; let sx = steps24(r.dx); let sy = steps24(r.dy)
+    while i < n {
+        if i + 8 > n { i = n - 8 }
+        let (ix, x) = eight_along(r.x, r.dx, i.to_i64(), sx); let (iy, y) = eight_along(r.y, r.dy, i.to_i64(), sy); let first = (iy * r.row.to_i64() + ix).to_i32()
+        let at = placed(x >> 24, y >> 24, first, 1, r.row); let tx = beyond(x); let u = [0i32; 8]; let w = [0i32; 8]
+        for j in 0..8u64 { let a = at[j].to_u64(); u[j] = std.bytes.load_u16_le(s, a).to_i32(); w[j] = std.bytes.load_u16_le(s, a + row).to_i32() }
+        let p = std.simd.i32x8.from_array(u); let q = std.simd.i32x8.from_array(w)
+        let v = part_way(part_way(std.simd.i32x8.to_f32(p & low), std.simd.i32x8.to_f32(p >> 8), tx), part_way(std.simd.i32x8.to_f32(q & low), std.simd.i32x8.to_f32(q >> 8), tx), beyond(y)); let o = cut_at(v, LINEAR_NEAR); let none = std.simd.i32x8.splat(0)
+        eight_out(o, mut d, i)
+        let bad = 255 - std.simd.boolx8.bitmask((o ^ cut_at(v, 0.0f32 - LINEAR_NEAR)) == none).to_u64()
+        if bad != 0 { left |= (bad & (on_edge(x, y, r.sure) | 255 - std.simd.boolx8.bitmask(((p ^ q) | ((p >> 8) ^ (p & low))) == none).to_u64())) << i }
+        i += 8
+    }
+    left
+}
+@inline(always)
+fn eight_out(o: simd<i32, 8>, mut d: [u8], i: u64) {
+    let v = b_u(packus(packs(o, o), packs(o, o))).to_array()
+    std.bytes.store_u64_le_slice(mut d, i, v[0].to_u64() | (v[4].to_u64() << 32))
+}
+/// Bicubic weights of four pixels along one direction, in parts of one.
+@inline(always)
+fn quarters(t: simd<f32, 8>) -> [simd<f32, 8>; 4] { let q = t * t; let c = q * t; let one = std.simd.f32x8.splat(1.0f32); [q + q - t - c, one - q - q + c, t + q - c, c - q] }
+/// The same in 2^22ths, as pairs of 16-bit numbers for madd: first two and last two, the high parts and then the low 8 bits. They add up to one.
+@inline(always) @overflow(wrap)
+fn quarters16(t: simd<f32, 8>) -> [simd<i32, 8>; 4] {
+    let w = quarters(t); let k = std.simd.f32x8.splat(4194304.0f32); let bias = std.simd.f32x8.splat(12582912.0f32); let none = std.simd.i32x8.splat(1262485504)
+    let a = f_i(w[0] * k + bias) - none; let c = f_i(w[2] * k + bias) - none; let e = f_i(w[3] * k + bias) - none; let b = std.simd.i32x8.splat(4194304) - a - c - e
+    let low = std.simd.i32x8.splat(65535); let byte = std.simd.i32x8.splat(255)
+    [((a >> 8) & low) | ((b >> 8) << 16), ((c >> 8) & low) | ((e >> 8) << 16), (a & byte) | ((b & byte) << 16), (c & byte) | ((e & byte) << 16)]
+}
+@inline(always)
+fn fours_of_two(v: simd<i32, 8>, order: simd<u8, 32>) -> simd<i16, 16> { b_s(std.simd.u8x32.swizzle(i_b(v), order)) }
+@inline(never) @overflow(wrap)
+fn cubic4(s: [u8], mut d: [u8], r: Fine, m: [simd<u8, 32>; 8]) -> u64 {
+    let n = d.len() / 4; let i: u64 = 0; let row = r.row.to_u64(); let left: u64 = 0; let flat = false; let unit = std.simd.f32x8.splat(0.0000002384185791015625f32); let sx = steps24(r.dx); let sy = steps24(r.dy)
+    while i < n {
+        if i + 8 > n { i = n - 8 }
+        let (ix, x) = eight_along(r.x, r.dx, i.to_i64(), sx); let (iy, y) = eight_along(r.y, r.dy, i.to_i64(), sy); let first = ((iy - 1) * r.row.to_i64() + (ix - 1) * 4).to_i32()
+        let at = placed(x >> 24, y >> 24, first, 4, r.row);
+        // After a stretch in one color, look first whether it goes on.
+        if flat && on_edge(x, y, r.sure) == 0 {
+            let c = [0u32; 8]; let all: u32 = 0
+            for j in 0..8u64 { c[j] = std.bytes.load_u32_le(s, at[j].to_u64()); all = all | unlike(s, at[j].to_u64(), row) }
+            if all == 0 { std.simd.u32x8.from_array(c).store(mut d, i * 4); i += 8; continue }
+        }
+        flat = false
+        let w = quarters16(beyond(x)); let h = quarters(beyond(y)); let o = [std.simd.i32x8.splat(0); 4]; let e = o; let any = o[0]; let m6 = m[6]; let m7 = m[7]; let seen = looked_at(r.solid)
+        for k in 0..4u64 { h[k] = h[k] * unit }
+        for j in 0..4u64 {
+            let a = at[j].to_u64(); let b = at[j + 4].to_u64(); let w0 = fours_of_two(w[0], m[j]); let w1 = fours_of_two(w[1], m[j]); let w2 = fours_of_two(w[2], m[j]); let w3 = fours_of_two(w[3], m[j]); let v = std.simd.f32x8.splat(0.0f32)
+            for k in 0..4u64 {
+                let p = two_rows(s, a + row * k, b + row * k); let p0 = b_s(std.simd.u8x32.swizzle(p, m6)); let p1 = b_s(std.simd.u8x32.swizzle(p, m7))
+                let sum = ((std.simd.i16x16.madd(p0, w0) + std.simd.i16x16.madd(p1, w1)) << 8) + std.simd.i16x16.madd(p0, w2) + std.simd.i16x16.madd(p1, w3)
+                v = std.simd.f32x8.fma(std.simd.i32x8.to_f32(sum), four_of(h[k], m[j]), v)
+            }
+            o[j] = cut_at(v, CUBIC_NEAR); e[j] = (o[j] ^ cut_at(v, 0.0f32 - CUBIC_NEAR)) & seen; any = any | e[j]
+        }
+        packus(packs(o[0], o[1]), packs(o[2], o[3])).store(mut d, i * 4)
+        if std.simd.boolx8.bitmask(any == std.simd.i32x8.splat(0)) != 255 {
+            let edge = on_edge(x, y, r.sure); let all: u32 = 0
+            for j in 0..8u64 { if (edge >> j) & 1 != 0 { left |= 1u64 << (i + j); continue }; let t = unlike(s, at[j].to_u64(), row); all = all | t; if t != 0 && doubt(e[j % 4], j / 4, t) { left |= 1u64 << (i + j) } }
+            flat = all == 0 && edge == 0
+        }
+        i += 8
+    }
+    left
+}
+/// Which bits differ anywhere among 2 x 2 pixels of four bytes.
+@inline(always)
+fn unlike2(s: [u8], at: u64, row: u64) -> u32 { let p = std.bytes.load_u32_le(s, at); (p ^ std.bytes.load_u32_le(s, at + 4)) | (p ^ std.bytes.load_u32_le(s, at + row)) | (p ^ std.bytes.load_u32_le(s, at + row + 4)) }
+/// Which bits differ anywhere among 4 x 4 pixels of four bytes.
+@inline(always)
+fn unlike(s: [u8], at: u64, row: u64) -> u32 {
+    let one = std.simd.u32x4.splat(std.bytes.load_u32_le(s, at)); let t = std.simd.u32x4.splat(0u32)
+    for k in 0..4u64 { t = t | (std.simd.u32x4.load(s, at + row * k) ^ one) }
+    let v = t.to_array(); v[0] | v[1] | v[2] | v[3]
+}
+@inline(never) @overflow(wrap)
+fn cubic1(s: [u8], mut d: [u8], r: Fine) -> u64 {
+    let n = d.len(); let i: u64 = 0; let row = r.row.to_u64(); let left: u64 = 0; let unit = std.simd.f32x8.splat(0.0000002384185791015625f32); let ends = std.simd.u32x8.splat(0xff00ffu32); let low = std.simd.i32x8.splat(65535); let high = std.simd.i32x8.splat(-65536); let sx = steps24(r.dx); let sy = steps24(r.dy)
+    while i < n {
+        if i + 8 > n { i = n - 8 }
+        let (ix, x) = eight_along(r.x, r.dx, i.to_i64(), sx); let (iy, y) = eight_along(r.y, r.dy, i.to_i64(), sy); let first = ((iy - 1) * r.row.to_i64() + ix - 1).to_i32()
+        let at = placed(x >> 24, y >> 24, first, 1, r.row); let w = quarters16(beyond(x)); let h = quarters(beyond(y)); let v = std.simd.f32x8.splat(0.0f32)
+        // First and third, second and fourth: the pairs that masks and shifts give.
+        let u0 = i_s((w[0] & low) | (w[1] << 16)); let u1 = i_s(u_i(i_u(w[0]) >> 16) | (w[1] & high)); let u2 = i_s((w[2] & low) | (w[3] << 16)); let u3 = i_s(u_i(i_u(w[2]) >> 16) | (w[3] & high)); let g = [ends; 4]
+        for k in 0..4u64 {
+            let t = [0u32; 8]
+            for j in 0..8u64 { t[j] = std.bytes.load_u32_le(s, at[j].to_u64() + row * k) }
+            g[k] = std.simd.u32x8.from_array(t); let p = i_s(u_i(g[k] & ends)); let q = i_s(u_i((g[k] >> 8) & ends))
+            let sum = ((std.simd.i16x16.madd(p, u0) + std.simd.i16x16.madd(q, u1)) << 8) + std.simd.i16x16.madd(p, u2) + std.simd.i16x16.madd(q, u3)
+            v = std.simd.f32x8.fma(std.simd.i32x8.to_f32(sum), h[k] * unit, v)
+        }
+        let o = cut_at(v, CUBIC_NEAR); eight_out(o, mut d, i); let none = std.simd.i32x8.splat(0); let bad = 255 - std.simd.boolx8.bitmask((o ^ cut_at(v, 0.0f32 - CUBIC_NEAR)) == none).to_u64()
+        if bad != 0 { left |= (bad & (on_edge(x, y, r.sure) | 255 - std.simd.boolx8.bitmask(u_i((g[0] ^ g[1]) | (g[0] ^ g[2]) | (g[0] ^ g[3]) | (g[0] ^ ((g[0] << 8) | (g[0] >> 24)))) == none).to_u64())) << i }
+        i += 8
+    }
+    left
+}
+
+/// Pixels `from` to `to` of row `y`, one at a time.
+fn singly(s: [u8], sw: i32, sh: i32, mut d: [u8], px: u64, m: [f64], a: [i64; 6], filter: i32, ink: u32, y: i32, from: u64, to: u64) {
+    for x in from..to {
+        let o = x * px
+        if filter == 0 {
+            let fx = (a[2] + a[1] * y.to_i64() + a[0] * x.to_i64()) >> 16; let fy = (a[5] + a[4] * y.to_i64() + a[3] * x.to_i64()) >> 16
+            if fx < 0 || fx >= sw.to_i64() || fy < 0 || fy >= sh.to_i64() { blank(mut d[o..o + px], px, ink); continue }
+            let i = (fy.to_u64() * sw.to_u64() + fx.to_u64()) * px
+            for k in 0..px { d[o + k] = s[i + k] }
+            continue
+        }
+        let xx = m[0] * (x.to_f64() + 0.5) + m[1] * (y.to_f64() + 0.5) + m[2]; let yy = m[3] * (x.to_f64() + 0.5) + m[4] * (y.to_f64() + 0.5) + m[5]
+        if xx < 0.0 || xx >= sw.to_f64() || yy < 0.0 || yy >= sh.to_f64() { blank(mut d[o..o + px], px, ink); continue }
+        xx -= 0.5; yy -= 0.5
+        let ix = xx.floor().to_i32(); let iy = yy.floor().to_i32(); let fx = xx - ix.to_f64(); let fy = yy - iy.to_f64()
+        for k in 0..px {
+            let v = 0.0
+            if filter == 2 {
+                let r = [0.0f64; 2]
+                for j in 0..2 { let c0 = tap(s, sw, sh, px, k, ix, iy + j.to_i32()); r[j] = c0 + (tap(s, sw, sh, px, k, ix + 1, iy + j.to_i32()) - c0) * fx }
+                v = r[0] + (r[1] - r[0]) * fy
+            } else {
+                let r = [0.0f64; 4]
+                for j in 0..4 { let yj = iy - 1 + j.to_i32(); r[j] = cubic(tap(s, sw, sh, px, k, ix - 1, yj), tap(s, sw, sh, px, k, ix, yj), tap(s, sw, sh, px, k, ix + 1, yj), tap(s, sw, sh, px, k, ix + 2, yj), fx) }
+                v = cubic(r[0], r[1], r[2], r[3], fy)
+                v = if v <= 0.0 { 0.0 } else if v >= 255.0 { 255.0 } else { v }
+            }
+            d[o + k] = v.to_u8()
+        }
+    }
+}
+fn fix(v: f64) -> i64 { (v * 65536.0 + 0.5).floor().to_i64() }
+@inline(always)
+fn cubic(a: f64, b: f64, c: f64, d: f64, t: f64) -> f64 { b + t * ((c - a) + t * ((2.0 * (a - b) + c - d) + t * (b - a - c + d))) }
+@inline(always)
+fn tap(s: [u8], w: i32, h: i32, px: u64, k: u64, x: i32, y: i32) -> f64 {
+    let cx = if x < 0 { 0 } else if x >= w { w - 1 } else { x }; let cy = if y < 0 { 0 } else if y >= h { h - 1 } else { y }
+    s[(cy.to_u64() * w.to_u64() + cx.to_u64()) * px + k].to_f64()
+}
+

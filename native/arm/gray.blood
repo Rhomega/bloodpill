@@ -1,0 +1,21 @@
+/// The sums that make gray out of colors, for ARM, in place of core/gray.blood there: with factors split in two bytes, as its
+/// quickest products take them, four pixels at a time.
+namespace bpil
+
+@inline(always) @overflow(wrap)
+fn four_sums(v: simd<u8, 16>, high: simd<u8, 16>, low: simd<u8, 16>, start: u32) -> simd<u32, 4> {
+    (std.simd.u8x16.udot(std.simd.u32x4.splat(0u32), v, high) << 8) + std.simd.u8x16.udot(std.simd.u32x4.splat(start), v, low)
+}
+@inline(always)
+fn factors(r: u8, g: u8, b: u8) -> simd<u8, 16> { std.simd.u8x16.from_array([r, g, b, 0u8, r, g, b, 0u8, r, g, b, 0u8, r, g, b, 0u8]) }
+@inline(always)
+fn eight_sums(v: simd<u8, 32>, high: simd<u8, 16>, low: simd<u8, 16>, start: u32) -> simd<u32, 8> {
+    let t = [0u8; 32]; v.store(mut t, 0); let r = [0u8; 32]
+    four_sums(std.simd.u8x16.load(t, 0), high, low, start).store(mut r, 0); four_sums(std.simd.u8x16.load(t, 16), high, low, start).store(mut r, 16); std.simd.u32x8.load(r, 0)
+}
+/// Gray of eight pixels, as 32-bit numbers: (19595 r + 38470 g + 7471 b + 32768) >> 16.
+@inline(always)
+fn gray8(v: simd<u8, 32>) -> simd<i32, 8> { u_i(eight_sums(v, factors(76u8, 150u8, 29u8), factors(139u8, 70u8, 47u8), 32768u32) >> 16) }
+/// 299 r + 587 g + 114 b.
+@inline(always)
+fn thousand8(v: simd<u8, 32>) -> simd<i32, 8> { u_i(eight_sums(v, factors(1u8, 2u8, 0u8), factors(43u8, 75u8, 114u8), 0u32)) }

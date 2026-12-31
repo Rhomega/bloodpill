@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bloodpill"
+description = "A Python imaging library for agents, written in Blood. Pillow's command names and pixels, faster and smaller. Experimental."
+dynamic = ["version", "readme"]  # both are worked out in setup.py
+requires-python = ">=3.11"
+keywords = ["pillow", "imaging", "agents", "screenshots", "blood"]
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY.md", "native/font/LICENSE"]
+authors = [{ name = "Gabriel Kent" }]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Multimedia :: Graphics",
+]
+[project.urls]
+Source = "https://github.com/Rhomega/bloodpill"
+Benchmarks = "https://github.com/Rhomega/bloodpill/blob/main/BENCHMARKS.md"
+
+[tool.setuptools]
+packages = ["bloodpill"]
+[tool.setuptools.package-data]
+bloodpill = ["default.ttf"]

@@ -1,0 +1,87 @@
+/// The 4x4 and 2x2 transforms behind JPEGs decoded at a half and a quarter of their size, a whole column pass at a time.
+/// Same sums as `idct4` and `idct2`; numbers are taken to 16 bits between the passes, as libjpeg-turbo's vector versions do.
+namespace image.jpeg
+
+@inline(always)
+priv fn as16(v: simd<i32, 8>) -> simd<i16, 16> { let t = [0u8; 32]; v.store(mut t, 0); std.simd.i16x16.load(t, 0) }
+@inline(always)
+priv fn twos(a: i32, b: i32) -> simd<i16, 16> { as16(std.simd.i32x8.splat((a & 0xffff) | (b << 16))) }
+/// Coefficients of one row times their table. The product's low 16 bits go in the low half of each number.
+@inline(always)
+@overflow(wrap)
+priv fn row_of(cs: [i16], base: u64, q: [i32], row: u64) -> simd<i32, 8> {
+    std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(cs, base + row * 8)) * std.simd.i32x8.load_slice(q, row * 8)
+}
+@inline(always)
+@overflow(wrap)
+priv fn beside16(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i16, 16> { as16((a & std.simd.i32x8.splat(0xffff)) | (b << 16)) }
+@inline(always)
+priv fn low_pairs(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { let x = a.to_array(); let y = b.to_array(); std.simd.i32x8.from_array([x[0], y[0], x[1], y[1], x[4], y[4], x[5], y[5]]) }
+@inline(always)
+priv fn high_pairs(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { let x = a.to_array(); let y = b.to_array(); std.simd.i32x8.from_array([x[2], y[2], x[3], y[3], x[6], y[6], x[7], y[7]]) }
+@inline(always)
+priv fn low_twos(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { let x = a.to_array(); let y = b.to_array(); std.simd.i32x8.from_array([x[0], x[1], y[0], y[1], x[4], x[5], y[4], y[5]]) }
+@inline(always)
+priv fn high_twos(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> { let x = a.to_array(); let y = b.to_array(); std.simd.i32x8.from_array([x[2], x[3], y[2], y[3], x[6], x[7], y[6], y[7]]) }
+
+/// Four numbers out of eight frequencies: `c0 << 14`, then the even and the odd sums.
+@inline(always)
+@overflow(wrap)
+priv fn four_out(c0: simd<i32, 8>, c26: simd<i16, 16>, c75: simd<i16, 16>, c31: simd<i16, 16>, by: i32) -> [simd<i32, 8>; 4] {
+    let half = std.simd.i32x8.splat(1i32 << (by - 1))
+    let e0 = (c0 << 14) + half; let e2 = std.simd.i16x16.madd(c26, twos(15137, -6270))
+    let o0 = std.simd.i16x16.madd(c75, twos(-1730, 11893)) + std.simd.i16x16.madd(c31, twos(-17799, 8697))
+    let o2 = std.simd.i16x16.madd(c75, twos(-4176, -4926)) + std.simd.i16x16.madd(c31, twos(7373, 20995))
+    let a = e0 + e2; let b = e0 - e2
+    [(a + o2) >> by, (b + o0) >> by, (b - o0) >> by, (a - o2) >> by]
+}
+
+@overflow(wrap)
+pub fn small4(cs: [i16], base: u64, q: [i32], mut dst: [u8], origin: u64, stride: u64) {
+    let r7 = row_of(cs, base, q, 7); let r5 = row_of(cs, base, q, 5); let r3 = row_of(cs, base, q, 3); let r1 = row_of(cs, base, q, 1)
+    let w = four_out(row_of(cs, base, q, 0), beside16(row_of(cs, base, q, 2), row_of(cs, base, q, 6)), beside16(r7, r5), beside16(r3, r1), 12)
+    // Columns 0 and 4, 1 and 5, 2 and 6, 3 and 7, each in its own half.
+    let a = low_pairs(w[0], w[1]); let b = low_pairs(w[2], w[3]); let c = high_pairs(w[0], w[1]); let d = high_pairs(w[2], w[3])
+    let c04 = low_twos(a, b); let c15 = high_twos(a, b); let c26 = low_twos(c, d); let c37 = high_twos(c, d)
+    let o = four_out(c04, beside16(c26, other_half(c26)), beside16(other_half(c37), other_half(c15)), beside16(c37, c15), 19)
+    let mid = std.simd.i32x8.splat(128); let v = [o[0] + mid, o[1] + mid, o[2] + mid, o[3] + mid]
+    // Only the lower halves count; back to rows.
+    let e = low_pairs(v[0], v[1]).to_array(); let f = low_pairs(v[2], v[3]).to_array(); let g = high_pairs(v[0], v[1]).to_array(); let h = high_pairs(v[2], v[3]).to_array()
+    let rows = [[e[0], e[1], f[0], f[1]], [e[2], e[3], f[2], f[3]], [g[0], g[1], h[0], h[1]], [g[2], g[3], h[2], h[3]]]
+    let zero = std.simd.i32x4.splat(0); let top = std.simd.i32x4.splat(255)
+    for i in 0..4u64 {
+        let x = std.simd.i32x4.min(std.simd.i32x4.max(std.simd.i32x4.from_array(rows[i]), zero), top).to_array()
+        std.bytes.store_u32_le_slice(mut dst, origin + i * stride, (x[0] | (x[1] << 8) | (x[2] << 16) | (x[3] << 24)).to_u32())
+    }
+}
+@inline(always)
+priv fn other_half(v: simd<i32, 8>) -> simd<i32, 8> { let x = v.to_array(); std.simd.i32x8.from_array([x[4], x[5], x[6], x[7], x[0], x[1], x[2], x[3]]) }
+
+@overflow(wrap)
+pub fn small2(cs: [i16], base: u64, q: [i32], mut dst: [u8], origin: u64, stride: u64) {
+    let r7 = row_of(cs, base, q, 7); let r5 = row_of(cs, base, q, 5); let r3 = row_of(cs, base, q, 3); let r1 = row_of(cs, base, q, 1)
+    let even = (row_of(cs, base, q, 0) << 15) + std.simd.i32x8.splat(4096)
+    let odd = std.simd.i16x16.madd(beside16(r7, r5), twos(-5906, 6967)) + std.simd.i16x16.madd(beside16(r3, r1), twos(-10426, 29692))
+    let u = ((even + odd) >> 13).to_array(); let v = ((even - odd) >> 13).to_array()
+    let k = std.simd.i32x4.from_array([29692, -10426, 6967, -5906])
+    let a = (std.simd.i32x4.from_array([u[1], u[3], u[5], u[7]]) * k).to_array(); let b = (std.simd.i32x4.from_array([v[1], v[3], v[5], v[7]]) * k).to_array()
+    let oa = a[0] + a[1] + a[2] + a[3]; let ob = b[0] + b[1] + b[2] + b[3]
+    let ea = (u[0] << 15) + 524288; let eb = (v[0] << 15) + 524288
+    dst[origin] = to_byte((ea + oa) >> 20); dst[origin + 1] = to_byte((ea - oa) >> 20)
+    dst[origin + stride] = to_byte((eb + ob) >> 20); dst[origin + stride + 1] = to_byte((eb - ob) >> 20)
+}
+@inline(always)
+priv fn to_byte(v: i32) -> u8 { let t = v + 128; (if t < 0 { 0 } else if t > 255 { 255 } else { t }).to_u8() }
+
+/// One block at 1, 2 or 4 pixels a side.
+@inline
+@overflow(wrap)
+pub fn small_block(cs: [i16], base: u64, q: [i32], size: u32, flat: bool, mut dst: [u8], origin: u64, stride: u64) {
+    if flat || size == 1 {
+        let v = to_byte((cs[base].to_i32() * q[0] + 4) >> 3); let n = size.to_u64()
+        if n == 4 { for i in 0..4u64 { std.bytes.store_u32_le_slice(mut dst, origin + i * stride, v.to_u32() * 0x01010101u32) }; return }
+        for i in 0..n { for j in 0..n { dst[origin + i * stride + j] = v } }
+        return
+    }
+    if size == 4 { small4(cs, base, q, mut dst, origin, stride) } else { small2(cs, base, q, mut dst, origin, stride) }
+}

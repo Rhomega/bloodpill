@@ -1,0 +1,7 @@
+/// Blood's `pkg/image` from release v0.0.24, without its tests, plus `native.blood` and
+/// `png/small.blood`, which were written for bloodpill.
+Package {
+    name: "image"
+    src: "."
+    caps: []
+}

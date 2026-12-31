@@ -1,0 +1,143 @@
+namespace bpil
+
+/// Callbacks into the C layer. `ctx` is an opaque pointer to its call record.
+extern service Host {
+    /// Copies one pass of unfiltered PNG rows into the new image. Row `y` starts at `y * (row_bytes + 1) + 1`.
+    fn rows(ctx: u64, x0: u32, y0: u32, dx: u32, dy: u32, w: u32, h: u32, row_bytes: u64, raw: [u8]) -> i32 = "bp_host_rows"
+    /// Receives a finished file, image or list of glyphs.
+    fn bytes(ctx: u64, data: [u8]) -> i32 = "bp_host_bytes"
+}
+
+// A trap makes an export return 0, so 0 never means success.
+const OK: i32 = 1
+const REFUSED: i32 = -1
+
+fn copy_of(px: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(px.len())
+    b.push_bytes(px)
+    std.bytes.Bytes.into_vec(move b)
+}
+fn put32(mut out: Vec<u8>, v: u32) { for i in 0u32..4 { out.push(((v >> (i * 8)) & 255).to_u8()) } }
+
+/// Returns the offset of the last IDAT's CRC plus one, or a negative number when refused.
+@export("bp_png_decode")
+pub fn bp_png_decode(ctx: u64, data: [u8], first_len: u64, w: u32, h: u32, depth: u32, color: u8, interlace: u8) -> i64 needs { Host } {
+    let passes = image.native_passes(w, h, depth, color, interlace) catch { _ => return -1 }
+    let img = image.png_native(data, first_len, passes, depth, color) catch { _ => return -1 }
+    for p in passes {
+        let end = p.at + (p.row_bytes + 1) * p.h.to_u64()
+        if Host.rows(ctx, p.x0, p.y0, p.dx, p.dy, p.w, p.h, p.row_bytes, img.raw[p.at..end]) != OK { return -2 }
+    }
+    img.tail.to_i64() + 1
+}
+
+/// JPEG, WebP, BMP or the first frame of a GIF: width and height in eight bytes, then RGBA pixels. A JPEG can come at 1, 2 or 4
+/// eighths of its size, which takes less work than decoding all of it.
+@export("bp_open")
+pub fn bp_open(ctx: u64, data: [u8], eighths: u32) -> i32 needs { Host } {
+    let img = if eighths == 8 { image.decode(data, image.Caps.default()) catch { _ => return REFUSED } }
+        else { image.jpeg_decode_with(data, image.Caps.default(), image.JpegOptions { scale: eighths }) catch { _ => return REFUSED } }
+    let head: Vec<u8> = []
+    put32(mut head, img.w); put32(mut head, img.h)
+    if Host.bytes(ctx, head.view_of()) != OK { return -2 }
+    Host.bytes(ctx, img.pixels.view_of())
+}
+
+/// Every GIF frame up to and including `last`: per frame four bytes of delay in ms; then the canvas after `last` as RGBA.
+/// Returns the number of frames seen plus one.
+@export("bp_gif")
+pub fn bp_gif(ctx: u64, data: [u8], last: u32) -> i32 needs { Host } {
+    let r = image.gif_open(data, image.Caps.default()) catch { _ => return REFUSED }
+    let head: Vec<u8> = []
+    let n: u32 = 0
+    while n <= last {
+        let f = image.gif_next(data, mut r) catch { _ => return REFUSED }
+        match f { .Some(g) => { put32(mut head, g.delay_ms); n += 1 }, .None => break }
+    }
+    if n == 0 { return REFUSED }
+    if Host.bytes(ctx, head.view_of()) != OK || Host.bytes(ctx, r.frame().pixels.view_of()) != OK { return -2 }
+    n.to_i32() + 1
+}
+
+/// Rows of 1, 2 or 4 bytes per pixel, or packed bits, to a zlib stream of PNG rows. `kind`: 0 RGB in four bytes, 1 RGBA, 2 smaller pixels.
+@export("bp_png_zlib")
+pub fn bp_png_zlib(ctx: u64, px: [u8], w: u32, h: u32, kind: i32, row_bytes: u32, bpp: u32, adaptive: bool) -> i32 needs { Host } {
+    if kind == 2 {
+        let n = row_bytes.to_u64() * h.to_u64()
+        if n == 0 || n != px.len() || n + h.to_u64() > image.NATIVE_MAX_BYTES { return REFUSED }
+        let out = image.png.small_zlib(px, row_bytes.to_u64(), h.to_u64(), bpp.to_u64(), adaptive) catch { _ => return REFUSED }
+        return Host.bytes(ctx, out.view_of())
+    }
+    let bytes = image.pixel_bytes(w, h, image.MAX_RASTER_PIXELS) catch { _ => return REFUSED }
+    if bytes != px.len() { return REFUSED }
+    let img = image.Image { w, h, pixels: copy_of(px) }
+    // The encoder drops the fourth byte only when it is 255 everywhere, and the caller writes "RGB" in the header either way.
+    if kind == 0 { solid(mut img.pixels.view_of_mut()) }
+    let out = image.png.encode_as(img, kind == 1) catch { _ => return REFUSED }
+    // Signature (8), IHDR (25), IDAT length and name (8) ahead; CRC (4) and IEND (12) behind.
+    if out.len() < 57 { return REFUSED }
+    Host.bytes(ctx, out.view_of()[41..out.len() - 16])
+}
+
+/// RGBA pixels to a whole file. `kind`: 0 JPEG 4:2:0, 1 JPEG 4:4:4, 2 lossless WebP, 3 GIF (256 colors at most), 4 gray JPEG.
+@export("bp_save")
+pub fn bp_save(ctx: u64, px: [u8], w: u32, h: u32, kind: i32, quality: u32) -> i32 needs { Host } {
+    let bytes = image.pixel_bytes(w, h, image.MAX_RASTER_PIXELS) catch { _ => return REFUSED }
+    if bytes != px.len() { return REFUSED }
+    let img = image.Image { w, h, pixels: copy_of(px) }
+    let out = match kind {
+        0 => image.jpeg.encode_420(img, quality) catch { _ => return REFUSED },
+        1 => image.jpeg.encode(img, quality) catch { _ => return REFUSED },
+        2 => image.webp_encode(img) catch { _ => return REFUSED },
+        4 => image.jpeg.encode_gray(img, quality) catch { _ => return REFUSED },
+        _ => image.gif_encode(img) catch { _ => return REFUSED },
+    }
+    Host.bytes(ctx, out.view_of())
+}
+
+/// Reads a font and draws glyphs. Answers in 32-bit words: units per em, ascent, descent, glyph count; then for each character
+/// glyph id, advance, kerning against the character before it, width, height, left, top; then all glyphs' pixels in order.
+@export("bp_glyphs")
+pub fn bp_glyphs(ctx: u64, data: [u8], face: u32, px: f32, chars: [u32], draw: bool) -> i32 needs { Host } {
+    let f = font_raster.Font.parse(data, face) catch { _ => return REFUSED }
+    let head: Vec<u8> = []; let all = std.bytes.Bytes.with_capacity(4096)
+    put32(mut head, f.units_per_em.to_u32()); put32(mut head, word(f.ascent.to_i32())); put32(mut head, word(f.descent.to_i32())); put32(mut head, chars.len().to_u32())
+    let scratch = font_raster.Scratch.new()
+    let was: u16 = 0
+    for c in chars {
+        let g = f.glyph_id(c)
+        put32(mut head, g.to_u32()); put32(mut head, f.advance_width(g).to_u32())
+        put32(mut head, word(if was != 0u16 && g != 0u16 { f.kerning(was, g).to_i32() } else { 0 }))
+        was = g
+        let r = if draw { f.draw(g, px, mut scratch) } else { font_raster.RasterGlyph {} }
+        put32(mut head, r.width); put32(mut head, r.height); put32(mut head, word(r.bearing_x)); put32(mut head, word(r.bearing_y))
+        all.push_bytes(r.alpha.view_of())
+    }
+    if Host.bytes(ctx, head.view_of()) != OK { return -2 }
+    let px_all = std.bytes.Bytes.into_vec(move all)
+    Host.bytes(ctx, px_all.view_of())
+}
+@overflow(wrap)
+fn word(v: i32) -> u32 { v.to_u32() }
+
+/// Palette numbers (each below 2^bits) to one GIF frame's compressed pixels.
+@export("bp_gif_data")
+pub fn bp_gif_data(ctx: u64, px: [u8], bits: u32) -> i32 needs { Host } {
+    if px.len() == 0 || bits < 1 || bits > 8 { return REFUSED }
+    let top = ((1u32 << bits) - 1).to_u8()
+    for v in px { if v > top { return REFUSED } }
+    let out = image.gif_frame_data(px, bits)
+    Host.bytes(ctx, out.view_of())
+}
+
+/// RGBA pixels to a lossy WebP's parts: the VP8 frame, and with `alpha` the payload of its ALPH chunk.
+@export("bp_webp")
+pub fn bp_webp(ctx: u64, px: [u8], w: u32, h: u32, quality: f32, alpha: bool) -> i32 needs { Host } {
+    let bytes = image.pixel_bytes(w, h, image.MAX_RASTER_PIXELS) catch { _ => return REFUSED }
+    if bytes != px.len() { return REFUSED }
+    let frame = image.vp8_encode(px, w, h, quality) catch { _ => return REFUSED }
+    if Host.bytes(ctx, frame.view_of()) != OK { return -2 }
+    if !alpha { return OK }
+    let a = image.webp_alpha(px, w, h) catch { _ => return REFUSED }
+    Host.bytes(ctx, a.view_of())
+}

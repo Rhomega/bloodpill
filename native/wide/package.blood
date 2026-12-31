@@ -1,0 +1,8 @@
+/// The heavy steps once more, for processors with AVX-512 and VNNI. build.sh adds core/helpers.blood and core/weights.blood.
+Package {
+    name: "bpil"
+    src: "."
+    caps: []
+    deps: []
+    ffi: Ffi { symbols: ["bp_*"] }
+}

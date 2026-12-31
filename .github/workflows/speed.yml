@@ -1,0 +1,78 @@
+# Times BloodPill against Pillow and pillow-allsimd. It runs only when someone starts it by hand.
+# GitHub's machines are shared, so take the figures as approximate. test.yml checks the pixels.
+name: speed
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: Timing rounds (each takes about two minutes)
+        default: "3"
+      machines:
+        description: both, x64 or arm64
+        default: both
+      maker:
+        description: Stop early unless the x86-64 machine has this maker's chip (AMD or Intel; empty for any)
+        default: ""
+      before:
+        description: A commit to build as well and time next to this one
+        default: ""
+      more:
+        description: 1 to time the cases of other.py too
+        default: ""
+permissions:
+  contents: read
+jobs:
+  x64:
+    if: inputs.machines != 'arm64'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      BLOOD: blood-0.0.24-linux-x86_64
+      BLOOD_SHA256: e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94
+    steps: &steps
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Processor
+        env:
+          MAKER: ${{ inputs.maker }}
+        run: |
+          lscpu | tee cpu.txt
+          { echo "### $(grep -m1 'Vendor ID' cpu.txt | cut -d: -f2 | xargs) $(grep -m1 'Model name' cpu.txt | cut -d: -f2 | xargs), $(uname -m), $(nproc) cores"
+            grep -q avx512_vnni cpu.txt && echo "Has AVX-512 with VNNI." || true; } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$(uname -m)" = x86_64 ] && ! grep -q "Vendor ID.*$MAKER" cpu.txt; then echo "Not the chip asked for ($MAKER)"; exit 1; fi
+      - name: Blood
+        run: |
+          curl -fsSL --retry 3 -o blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v0.0.24/$BLOOD.tar.gz"
+          echo "$BLOOD_SHA256  blood.tar.gz" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/blood" && tar xzf blood.tar.gz -C "$RUNNER_TEMP/blood"
+          dirname "$(find "$RUNNER_TEMP/blood" -name blood -type f | head -1)" >> "$GITHUB_PATH"
+      - name: Pillow, pillow-allsimd and a font
+        run: |
+          python -m venv ../pillow && ../pillow/bin/pip install -q --only-binary :all: pillow==13.0.0 numpy
+          python -m venv ../allsimd && ../allsimd/bin/pip install -q --only-binary :all: pillow-allsimd==13.0.0.post4
+          fc-list | grep -q DejaVuSans.ttf || { sudo apt-get update -q && sudo apt-get install -yq fonts-dejavu-core; }
+      - name: Build
+        run: |
+          sh build.sh
+          if [ -n "$BEFORE" ]; then git fetch -q --depth 1 origin "$BEFORE"; git worktree add -q ../before FETCH_HEAD; sh ../before/build.sh; fi
+        env:
+          BEFORE: ${{ inputs.before }}
+      - name: Speed
+        env:
+          SECONDS_EACH: "0.4"
+          MORE: ${{ inputs.more }}
+          BEFORE: ${{ inputs.before && '../before' }}
+        run: |
+          ../pillow/bin/python tests/pictures.py "$RUNNER_TEMP/pictures"
+          ../pillow/bin/python tests/turns.py "${{ inputs.rounds }}" "$RUNNER_TEMP/pictures" ../pillow/bin/python ../allsimd/bin/python $BEFORE | tee speed.txt; test "${PIPESTATUS[0]}" = 0
+          cat speed.txt >> "$GITHUB_STEP_SUMMARY"
+  arm64:
+    if: inputs.machines != 'x64'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    env:
+      BLOOD: blood-0.0.24-linux-arm64
+      BLOOD_SHA256: 668b100fa33ad18a6ecd06977bf758c0c24eccdcdf2ea8f813d37d83c7f483d9
+    steps: *steps

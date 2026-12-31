@@ -1,0 +1,147 @@
+/// Small vector steps shared by the pixel loops. Each compiles to one or two AVX2 instructions; the lane loops below are how
+/// Blood 0.0.24 spells interleaving and packing, which its `std.simd` has no names for.
+namespace bpil
+
+
+@inline(always)
+fn b_s(v: simd<u8, 32>) -> simd<i16, 16> { let t = [0u8; 32]; v.store(mut t, 0); std.simd.i16x16.load(t, 0) }
+@inline(always)
+fn s_b(v: simd<i16, 16>) -> simd<u8, 32> { let t = [0u8; 32]; v.store(mut t, 0); std.simd.u8x32.load(t, 0) }
+@inline(always)
+fn b_u(v: simd<u8, 32>) -> simd<u32, 8> { let t = [0u8; 32]; v.store(mut t, 0); std.simd.u32x8.load(t, 0) }
+@inline(always)
+fn u_b(v: simd<u32, 8>) -> simd<u8, 32> { let t = [0u8; 32]; v.store(mut t, 0); std.simd.u8x32.load(t, 0) }
+@inline(always)
+fn b_i(v: simd<u8, 32>) -> simd<i32, 8> { let t = [0u8; 32]; v.store(mut t, 0); std.simd.i32x8.load(t, 0) }
+@inline(always)
+fn i_b(v: simd<i32, 8>) -> simd<u8, 32> { let t = [0u8; 32]; v.store(mut t, 0); std.simd.u8x32.load(t, 0) }
+@inline(always)
+fn i_u(v: simd<i32, 8>) -> simd<u32, 8> { let t = [0u8; 32]; v.store(mut t, 0); std.simd.u32x8.load(t, 0) }
+@inline(always)
+fn u_i(v: simd<u32, 8>) -> simd<i32, 8> { let t = [0u8; 32]; v.store(mut t, 0); std.simd.i32x8.load(t, 0) }
+@inline(always)
+fn i_s(v: simd<i32, 8>) -> simd<i16, 16> { let t = [0u8; 32]; v.store(mut t, 0); std.simd.i16x16.load(t, 0) }
+@inline(always)
+fn s_i(v: simd<i16, 16>) -> simd<i32, 8> { let t = [0u8; 32]; v.store(mut t, 0); std.simd.i32x8.load(t, 0) }
+@inline(always)
+fn s_w(v: simd<i16, 16>) -> simd<u16, 16> { let t = [0u8; 32]; v.store(mut t, 0); std.simd.u16x16.load(t, 0) }
+@inline(always)
+fn w_s(v: simd<u16, 16>) -> simd<i16, 16> { let t = [0u8; 32]; v.store(mut t, 0); std.simd.i16x16.load(t, 0) }
+
+@inline(always)
+fn f_i(v: simd<f32, 8>) -> simd<i32, 8> { let t = [0u8; 32]; v.store(mut t, 0); std.simd.i32x8.load(t, 0) }
+@inline(always)
+fn bzero() -> simd<u8, 32> { std.simd.u8x32.splat(0u8) }
+
+/// Bytes of `a` and `b` in turn, from the low (or high) half of each 16-byte lane.
+@inline(always)
+fn lo8(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> {
+    let x = a.to_array(); let y = b.to_array()
+    std.simd.u8x32.from_array([x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3], x[4], y[4], x[5], y[5], x[6], y[6], x[7], y[7], x[16], y[16], x[17], y[17], x[18], y[18], x[19], y[19], x[20], y[20], x[21], y[21], x[22], y[22], x[23], y[23]])
+}
+@inline(always)
+fn hi8(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> {
+    let x = a.to_array(); let y = b.to_array()
+    std.simd.u8x32.from_array([x[8], y[8], x[9], y[9], x[10], y[10], x[11], y[11], x[12], y[12], x[13], y[13], x[14], y[14], x[15], y[15], x[24], y[24], x[25], y[25], x[26], y[26], x[27], y[27], x[28], y[28], x[29], y[29], x[30], y[30], x[31], y[31]])
+}
+@inline(always)
+fn lo16(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array(); let y = b.to_array()
+    std.simd.i16x16.from_array([x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3], x[8], y[8], x[9], y[9], x[10], y[10], x[11], y[11]])
+}
+@inline(always)
+fn hi16(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array(); let y = b.to_array()
+    std.simd.i16x16.from_array([x[4], y[4], x[5], y[5], x[6], y[6], x[7], y[7], x[12], y[12], x[13], y[13], x[14], y[14], x[15], y[15]])
+}
+@inline(always)
+fn lo32(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> { let x = a.to_array(); let y = b.to_array(); std.simd.u32x8.from_array([x[0], y[0], x[1], y[1], x[4], y[4], x[5], y[5]]) }
+@inline(always)
+fn hi32(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> { let x = a.to_array(); let y = b.to_array(); std.simd.u32x8.from_array([x[2], y[2], x[3], y[3], x[6], y[6], x[7], y[7]]) }
+@inline(always)
+fn lo64(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> { let x = a.to_array(); let y = b.to_array(); std.simd.u32x8.from_array([x[0], x[1], y[0], y[1], x[4], x[5], y[4], y[5]]) }
+@inline(always)
+fn hi64(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> { let x = a.to_array(); let y = b.to_array(); std.simd.u32x8.from_array([x[2], x[3], y[2], y[3], x[6], x[7], y[6], y[7]]) }
+/// The low halves of both, or the high halves.
+@inline(always)
+fn lows(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> { let x = a.to_array(); let y = b.to_array(); std.simd.u32x8.from_array([x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]]) }
+@inline(always)
+fn highs(a: simd<u32, 8>, b: simd<u32, 8>) -> simd<u32, 8> { let x = a.to_array(); let y = b.to_array(); std.simd.u32x8.from_array([x[4], x[5], x[6], x[7], y[4], y[5], y[6], y[7]]) }
+/// 64-bit groups 0 2 1 3: puts right what packing two vectors leaves crossed.
+@inline(always)
+fn cross(v: simd<u8, 32>) -> simd<u8, 32> { let x = b_u(v).to_array(); u_b(std.simd.u32x8.from_array([x[0], x[1], x[4], x[5], x[2], x[3], x[6], x[7]])) }
+
+/// 16-bit numbers to bytes, held to 0..255, lane by lane: undoes `lo0` and `hi0`.
+@inline(always)
+fn packus(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<u8, 32> {
+    let x = a.to_array(); let y = b.to_array(); let r = [0u8; 32]
+    for i in 0..8u64 { r[i] = sat8(x[i]); r[i + 8] = sat8(y[i]); r[i + 16] = sat8(x[i + 8]); r[i + 24] = sat8(y[i + 8]) }
+    std.simd.u8x32.from_array(r)
+}
+@inline(always)
+fn sat8(v: i16) -> u8 { (if v < 0i16 { 0i16 } else if v > 255i16 { 255i16 } else { v }).to_u8() }
+/// 32-bit numbers to 16 bits, held to the signed range, lane by lane.
+@inline(always)
+fn packs(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i16, 16> {
+    let x = a.to_array(); let y = b.to_array()
+    std.simd.i16x16.from_array([sat16(x[0]), sat16(x[1]), sat16(x[2]), sat16(x[3]), sat16(y[0]), sat16(y[1]), sat16(y[2]), sat16(y[3]),
+        sat16(x[4]), sat16(x[5]), sat16(x[6]), sat16(x[7]), sat16(y[4]), sat16(y[5]), sat16(y[6]), sat16(y[7])])
+}
+@inline(always)
+fn sat16(v: i32) -> i16 { (if v < -32768 { -32768 } else if v > 32767 { 32767 } else { v }).to_i16() }
+/// Four vectors of numbers to 32 bytes in order.
+@inline(always)
+fn bytes32(a: simd<i32, 8>, b: simd<i32, 8>, c: simd<i32, 8>, d: simd<i32, 8>) -> simd<u8, 32> {
+    let v = b_u(packus(packs(a, b), packs(c, d))).to_array()
+    u_b(std.simd.u32x8.from_array([v[0], v[4], v[1], v[5], v[2], v[6], v[3], v[7]]))
+}
+
+@inline(always) @overflow(wrap)
+fn mulhiu(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = s_w(a).to_array(); let y = s_w(b).to_array(); let r = [0u16; 16]
+    for i in 0..16u64 { r[i] = ((x[i].to_u32() * y[i].to_u32()) >> 16).to_u16() }
+    w_s(std.simd.u16x16.from_array(r))
+}
+@inline(always) @overflow(wrap)
+fn mullo(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { a * b }
+@inline(always) @overflow(wrap)
+fn add16(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { a + b }
+@inline(always)
+fn shr16(a: simd<i16, 16>, n: u16) -> simd<i16, 16> { (a >> i16s(n.to_i32())) & i16s((65535i32 >> n.to_i32()).to_i16().to_i32()) }
+@inline(always)
+fn i16s(v: i32) -> simd<i16, 16> { std.simd.i16x16.splat(v.to_i16()) }
+/// `v` / 255, rounded, for products of two bytes (below 2^16, read as unsigned).
+@inline(always)
+fn by255(v: simd<i16, 16>) -> simd<i16, 16> { let t = add16(v, i16s(128)); shr16(add16(shr16(t, 8), t), 8) }
+
+/// Each byte of `s[at..at + 8]` four times over.
+@inline(always)
+fn four_each(s: [u8], at: u64) -> simd<u8, 32> {
+    let v = std.simd.u8x16.from_array(half16(s, at)).to_array(); let r = [0u8; 32]
+    for i in 0..8u64 { r[i * 4] = v[i]; r[i * 4 + 1] = v[i]; r[i * 4 + 2] = v[i]; r[i * 4 + 3] = v[i] }
+    std.simd.u8x32.from_array(r)
+}
+@inline(always)
+fn half16(s: [u8], at: u64) -> [u8; 16] { let t = [0u8; 16]; std.bytes.store_u64_le_slice(mut t, 0, std.bytes.load_u64_le(s, at)); t }
+
+/// A pattern of 16 for both lanes.
+@inline(always)
+fn both(p: [u8; 16]) -> simd<u8, 32> { let r = [0u8; 32]; for i in 0..16u64 { r[i] = p[i]; r[i + 16] = p[i] }; std.simd.u8x32.from_array(r) }
+
+/// Every second byte as a 16-bit number, from the first byte or the second; `weave` puts them back. No bytes have to move.
+@inline(always)
+fn evens(v: simd<u8, 32>) -> simd<i16, 16> { b_s(v) & i16s(255) }
+@inline(always)
+fn odds(v: simd<u8, 32>) -> simd<i16, 16> { shr16(b_s(v), 8) }
+@inline(always)
+fn weave(e: simd<i16, 16>, o: simd<i16, 16>) -> simd<u8, 32> { s_b(e | w_s(s_w(o) << 8u16)) }
+/// Byte `k` of each four, as 32-bit numbers.
+@inline(always)
+fn nth(v: simd<u8, 32>, k: u32) -> simd<i32, 8> { u_i((b_u(v) >> (k * 8)) & std.simd.u32x8.splat(255u32)) }
+
+/// `a` where the mask byte is 0, `b` where it is 255, in between by Pillow's rounding.
+@inline(always)
+fn mix255(a: simd<u8, 32>, b: simd<u8, 32>, m: simd<u8, 32>) -> simd<u8, 32> {
+    let n = ~m
+    weave(by255(add16(mullo(evens(a), evens(n)), mullo(evens(b), evens(m)))), by255(add16(mullo(odds(a), odds(n)), mullo(odds(b), odds(m)))))
+}

@@ -1,0 +1,150 @@
+/// Steps that several kernels share: halves of vectors, resizing filters, and colors times their alpha and back.
+namespace bpil
+
+/// Low halves.
+@inline(always)
+fn halves_lo(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> {
+    let x = a.to_array(); let y = b.to_array()
+    std.simd.u8x32.from_array([x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7], y[8], y[9], y[10], y[11], y[12], y[13], y[14], y[15]])
+}
+/// High halves.
+@inline(always)
+fn halves_hi(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> {
+    let x = a.to_array(); let y = b.to_array()
+    std.simd.u8x32.from_array([x[16], x[17], x[18], x[19], x[20], x[21], x[22], x[23], x[24], x[25], x[26], x[27], x[28], x[29], x[30], x[31], y[16], y[17], y[18], y[19], y[20], y[21], y[22], y[23], y[24], y[25], y[26], y[27], y[28], y[29], y[30], y[31]])
+}
+
+@inline(always)
+fn join(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 32> {
+    let x = a.to_array(); let y = b.to_array()
+    std.simd.u8x32.from_array([x[0], x[1], x[2], x[3], x[4], x[5], x[6], x[7], x[8], x[9], x[10], x[11], x[12], x[13], x[14], x[15], y[0], y[1], y[2], y[3], y[4], y[5], y[6], y[7], y[8], y[9], y[10], y[11], y[12], y[13], y[14], y[15]])
+}
+/// High half of the 16 x 16-bit product, lane by lane.
+@inline(always)
+@overflow(wrap)
+fn mulhi(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array(); let y = b.to_array(); let r = [0i16; 16]
+    for i in 0..16u64 { r[i] = ((x[i].to_i32() * y[i].to_i32()) >> 16).to_i16() }
+    std.simd.i16x16.from_array(r)
+}
+
+
+
+
+/// As in Pillow, where the two numbers of Hamming are 32-bit fractions.
+fn filter_at(f: i32, v: f64) -> f64 {
+    let x = v.abs()
+    match f {
+        1 => if x == 0.0 { 1.0 } else if x >= 3.0 { 0.0 } else { let a = x * 3.141592653589793; let b = a / 3.0; std.f64.sin(a) / a * std.f64.sin(b) / b },
+        2 => if x < 1.0 { 1.0 - x } else { 0.0 },
+        3 => if x < 1.0 { (1.5 * x - 2.5) * x * x + 1.0 } else if x < 2.0 { (((x - 5.0) * x + 8.0) * x - 4.0) * -0.5 } else { 0.0 },
+        4 => if v > -0.5 && v <= 0.5 { 1.0 } else { 0.0 },
+        _ => if x == 0.0 { 1.0 } else if x >= 1.0 { 0.0 } else { let a = x * 3.141592653589793; std.f64.sin(a) / a * (0.5400000214576721 + 0.46000000834465027 * std.f64.cos(a)) },
+    }
+}
+
+
+
+
+
+
+
+
+@overflow(wrap)
+fn bits16(v: i16) -> u16 { v.to_u16() }
+/// How a group of four pixels splits into channel pairs: pixels 0 and 1, then 2 and 3; then how four results go back to pixels. Hidden from the compiler, as `order` is.
+fn mixers() -> [simd<u8, 32>; 3] {
+    let t = [255u8; 96]
+    for h in 0..4u64 { for c in 0..4u64 { for k in 0..2u64 { t[h * 16 + c * 4 + k * 2] = (h / 2 * 8 + c + k * 4).to_u8() } } }
+    for h in 0..2u64 { for j in 0..4u64 { for c in 0..4u64 { t[64 + h * 16 + j * 4 + c] = (c * 4 + j % 2 * 2 + j / 2).to_u8() } } }
+    let any = (1u64).black_box(); t[(any + 63) % 96] = (0u8).black_box(); t[any % 64] = (255u8).black_box(); t[(any + 32) % 64] = (255u8).black_box()
+    [std.simd.u8x32.load(t, 0), std.simd.u8x32.load(t, 32), std.simd.u8x32.load(t, 64)]
+}
+
+
+
+/// True when every alpha byte is 255.
+@inline(never)
+fn opaque(p: [u8]) -> bool {
+    let all = std.simd.u8x32.splat(255u8)
+    let i: u64 = 0
+    while i + 32 <= p.len() { all = all & std.simd.u8x32.load(p, i); i += 32 }
+    let m = if std.simd.boolx32.bitmask(all == std.simd.u8x32.splat(255u8)) & 0x88888888u32 == 0x88888888u32 { 255u8 } else { 0u8 }
+    while i + 4 <= p.len() { m = m & p[i + 3]; i += 4 }
+    m == 255u8
+}
+
+/// `v * a / 255`, rounded as Pillow rounds it.
+@inline(always)
+@overflow(wrap)
+fn mul255(v: u8, a: u8) -> u8 { let t = v.to_u16() * a.to_u16() + 128u16; ((t + (t >> 8)) >> 8).to_u8() }
+/// Pillow's RGBA to RGBa.
+@inline(never)
+@overflow(wrap)
+fn premultiply(p: [u8], mut d: [u8]) {
+    let n = d.len()
+    if p.len() != n || n % 4 != 0 { return }
+    let i: u64 = 0
+    let t = [0u8; 32]
+    while i + 16 <= n {
+        std.simd.i16x16.widen_u8(std.simd.u8x16.load(p, i)).store(mut t, 0)
+        let v = std.simd.u16x16.load(t, 0); let x = v.to_array()
+        let f = std.simd.u16x16.from_array([x[3], x[3], x[3], 255u16, x[7], x[7], x[7], 255u16, x[11], x[11], x[11], 255u16, x[15], x[15], x[15], 255u16])
+        let q = v * f + std.simd.u16x16.splat(128u16)
+        let r = ((q + (q >> std.simd.u16x16.splat(8u16))) >> std.simd.u16x16.splat(8u16)).to_array()
+        std.simd.u8x16.from_array([r[0].to_u8(), r[1].to_u8(), r[2].to_u8(), r[3].to_u8(), r[4].to_u8(), r[5].to_u8(), r[6].to_u8(), r[7].to_u8(), r[8].to_u8(), r[9].to_u8(), r[10].to_u8(), r[11].to_u8(), r[12].to_u8(), r[13].to_u8(), r[14].to_u8(), r[15].to_u8()]).store(mut d, i)
+        i += 16
+    }
+    while i < n {
+        let a = p[i + 3]
+        d[i] = mul255(p[i], a); d[i + 1] = mul255(p[i + 1], a); d[i + 2] = mul255(p[i + 2], a); d[i + 3] = a
+        i += 4
+    }
+}
+@inline(always)
+fn to_f(v: simd<i32, 8>) -> simd<f32, 8> { let x = v.to_array(); std.simd.f32x8.from_array([x[0].to_f32(), x[1].to_f32(), x[2].to_f32(), x[3].to_f32(), x[4].to_f32(), x[5].to_f32(), x[6].to_f32(), x[7].to_f32()]) }
+/// Whole part, at most 255. Adding 1.5 * 2^23 leaves the rounded number in the low bits; taking 0.4999 off first turns rounding
+/// into rounding down, and is still right for exact whole numbers.
+@inline(always)
+fn whole8(v: simd<f32, 8>) -> simd<i32, 8> {
+    let t = [0u8; 32]
+    (std.simd.f32x8.min(v, std.simd.f32x8.splat(255.0f32)) - std.simd.f32x8.splat(0.4999f32) + std.simd.f32x8.splat(12582912.0f32)).store(mut t, 0)
+    std.simd.i32x8.load(t, 0) & std.simd.i32x8.splat(255)
+}
+/// Pillow's RGBa to RGBA. 
+@inline(never)
+@overflow(wrap)
+fn unpremultiply(mut d: [u8]) {
+    let n = d.len() / 4 * 4
+    let low = std.simd.i32x8.splat(255); let full = std.simd.f32x8.splat(255.0f32); let none = std.simd.i32x8.splat(0)
+    let s8 = std.simd.i32x8.splat((8i32).black_box()); let s16 = std.simd.i32x8.splat((16i32).black_box()); let s24 = std.simd.i32x8.splat((24i32).black_box())
+    let t = [0u8; 32]
+    let i: u64 = 0
+    while i < n {
+        let m = std.num.min<u64>(32, n - i)
+        if m < 32 { for k in 0..m { t[k] = d[i + k] } }
+        let v = if m == 32 { std.simd.i32x8.load(d, i) } else { std.simd.i32x8.load(t, 0) }
+        let a = (v >> s24) & low
+        let inv = full / to_f(std.simd.i32x8.select(a == none, low, a))
+        let r = whole8(to_f(v & low) * inv); let g = whole8(to_f((v >> s8) & low) * inv); let b = whole8(to_f((v >> s16) & low) * inv)
+        let o = r | (g << s8) | (b << s16) | (a << s24)
+        if m == 32 { o.store(mut d, i) } else { o.store(mut t, 0); for k in 0..m { d[i + k] = t[k] } }
+        i += 32
+    }
+}
+
+/// RGB to RGBX.
+@inline(never)
+fn spread(p: [u8], mut d: [u8]) {
+    let n = d.len() / 4
+    if p.len() != n * 3 || d.len() != n * 4 { return }
+    let m = std.simd.u8x16.from_array([0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16])
+    let i: u64 = 0
+    while i + 6 <= n { std.simd.u8x16.swizzle(std.simd.u8x16.load(p, i * 3), m).store(mut d, i * 4); i += 4 }
+    while i < n { d[i * 4] = p[i * 3]; d[i * 4 + 1] = p[i * 3 + 1]; d[i * 4 + 2] = p[i * 3 + 2]; i += 1 }
+}
+@inline(never)
+fn solid(mut d: [u8]) { for i in 0..d.len() / 4 { d[i * 4 + 3] = 255u8 } }
+
+@inline(always)
+fn copy(mut d: [u8], s: [u8]) { if d.len() == s.len() { let _ = std.slice.copy_bytes(mut d, s) } }

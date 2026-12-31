@@ -1,0 +1,38 @@
+# Puts a release on PyPI. It never starts by itself: someone has to run it by hand, on a version tag, and type the version.
+# PyPI trusts this file in this repository, through the "pypi" environment, so no password or token is stored anywhere.
+name: release
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The version to publish, as a check (for example 0.1.0). Start this from the tag of the same version.
+        required: true
+permissions:
+  contents: read
+jobs:
+  right-version:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          grep -qx "__version__ = \"$VERSION\"" bloodpill/__init__.py || { echo "bloodpill/__init__.py has another version than $VERSION"; exit 1; }
+          test "$GITHUB_REF" = "refs/tags/v$VERSION" || { echo "Start this from the tag v$VERSION, not from $GITHUB_REF"; exit 1; }
+        env:
+          VERSION: ${{ inputs.version }}
+  test:
+    needs: right-version
+    uses: ./.github/workflows/test.yml
+  pypi:
+    needs: test
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: package-*
+          path: dist
+          merge-multiple: true
+      - run: ls -l dist; test "$(ls dist/*.whl | wc -l)" = 2
+      - uses: pypa/gh-action-pypi-publish@release/v1

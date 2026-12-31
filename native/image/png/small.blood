@@ -1,0 +1,97 @@
+/// Written for bloodpill: filters and compresses rows of 1 or 2 bytes per pixel, or packed bits.
+namespace image.png
+
+@inline
+priv fn small_predict(filter: u8, left: u8, up: u8, diag: u8) -> u8 {
+    match filter {
+        0 => 0,
+        1 => left,
+        2 => up,
+        3 => ((left.to_u32() + up.to_u32()) >> 1).to_u8(),
+        _ => {
+            let p = left.to_i32() + up.to_i32() - diag.to_i32()
+            let a = (p - left.to_i32()).abs()
+            let b = (p - up.to_i32()).abs()
+            let c = (p - diag.to_i32()).abs()
+            if a <= b && a <= c { left } else if b <= c { up } else { diag }
+        },
+    }
+}
+
+@inline
+priv fn small_cost(delta: u8) -> u32 { if delta < 128 { delta.to_u32() } else { 256 - delta.to_u32() } }
+
+/// Picks the filter with the least sum of absolute differences and writes the filtered row
+/// behind its filter byte. `above` is all zeros for the first row.
+priv fn small_filter_row(row: [u8], above: [u8], bpp: u64, mut out: [u8]) {
+    let n = row.len()
+    let totals = [0u64; 5]
+    let i: u64 = 0
+    let head = std.num.min<u64>(bpp, n)
+    while i < head {
+        for f in 0..5u8 { totals[f] = totals[f] + small_cost(row[i].wrapping_sub(small_predict(f, 0, above[i], 0))).to_u64() }
+        i += 1
+    }
+    while n - i >= 32 {
+        let take = std.num.min<u64>((n - i) & ~31u64, 8160)
+        let ct = [0u32; 5]
+        score_chunk32_rgba(row[i..i + take], above[i..i + take], row[i - bpp..i + take - bpp], above[i - bpp..i + take - bpp], mut ct)
+        for f in 0..5u64 { totals[f] = totals[f] + ct[f].to_u64() }
+        i += take
+    }
+    while i < n {
+        for f in 0..5u8 {
+            let p = small_predict(f, row[i - bpp], above[i], above[i - bpp])
+            totals[f] = totals[f] + small_cost(row[i].wrapping_sub(p)).to_u64()
+        }
+        i += 1
+    }
+    let best: u8 = 0
+    for f in 1..5u8 { if totals[f] < totals[best] { best = f } }
+    out[0] = best
+    i = 0
+    while i < head {
+        out[i + 1] = row[i].wrapping_sub(small_predict(best, 0, above[i], 0))
+        i += 1
+    }
+    while n - i >= 32 {
+        let x = std.simd.u8x32.load(row, i)
+        let left = std.simd.u8x32.load(row, i - bpp)
+        let up = std.simd.u8x32.load(above, i)
+        let p = match best {
+            0 => std.simd.u8x32.splat(0),
+            1 => left,
+            2 => up,
+            3 => average32(left, up),
+            _ => paeth32(left, up, std.simd.u8x32.load(above, i - bpp)),
+        }
+        std.simd.u8x32.store(std.simd.u8x32.wrapping_sub(x, p), mut out, i + 1)
+        i += 32
+    }
+    while i < n {
+        out[i + 1] = row[i].wrapping_sub(small_predict(best, row[i - bpp], above[i], above[i - bpp]))
+        i += 1
+    }
+}
+
+/// The zlib stream for `h` rows of `row` bytes each. `adaptive` tries all five filters;
+/// otherwise rows are stored unfiltered, which suits palette indexes.
+pub fn small_zlib(pixels: [u8], row: u64, h: u64, bpp: u64, adaptive: bool) -> Vec<u8> fails { image.Error } {
+    if row == 0 || h == 0 || bpp == 0 || bpp > 2 || pixels.len() / row < h { fail image.Error.Malformed }
+    let raw: Vec<u8> = Vec.filled((row + 1) * h, 0u8)
+    let zeros: Vec<u8> = Vec.filled(row, 0u8)
+    {
+        let rs = raw.view_of_mut()
+        for y in 0..h {
+            let cur = pixels[y * row..(y + 1) * row]
+            let at = y * (row + 1)
+            if adaptive {
+                let up: [u8] = if y > 0 { pixels[(y - 1) * row..y * row] } else { zeros.view_of() }
+                small_filter_row(cur, up, bpp, mut rs[at..at + row + 1])
+            } else {
+                let _ = std.slice.copy_bytes(mut rs[at + 1..at + 1 + row], cur)
+            }
+        }
+    }
+    compress_rows(move raw)
+}

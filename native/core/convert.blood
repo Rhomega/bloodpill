@@ -1,0 +1,348 @@
+/// Changing the kind of pixel: gray, color, alpha, palettes, tables and planes. Whole vectors first, then the last few pixels one by one.
+namespace bpil
+
+
+/// `how`: 0 gray to four bytes, 1 color to gray, 2 palette to color (`table` = 256 x RGBA), 3 color with alpha made solid,
+/// 4 four bytes to three, 5 three to four, 6 gray+alpha four to two, 7 two to four, 8 gray to black and white with dither,
+/// 9 the same by threshold, 10 first byte of four, 11 alpha byte of four, 12 one byte through `table`, 13 every byte of four through `table`,
+/// 14 second byte, 15 third byte, 16 color to gray + solid alpha, 17 color to gray, keeping alpha,
+/// 18 color times alpha, 19 the reverse, 20 four bytes to blue-green-red, 23 four bytes whose alpha becomes the plane `table`,
+/// 24 one byte to packed bits (rows start on a byte), 25 the reverse,
+/// 26 color to gray the way Pillow weighs it before dithering, 27 color to black and white by threshold,
+/// 28 four bytes to 255 where all are zero, else 0.
+@export("bp_convert")
+pub fn bp_convert(s: [u8], mut d: [u8], w: u64, how: i32, table: [u8]) -> i32 {
+    if how == 24 || how == 25 { return bits(s, mut d, w, how == 24) }
+    let (a, b): (u64, u64) = match how { 0 => (1, 4), 1 => (4, 1), 2 => (1, 4), 3 => (4, 4), 4 => (4, 3), 5 => (3, 4), 6 => (4, 2), 7 => (2, 4), 8 => (1, 1), 9 => (1, 1), 10 => (4, 1), 11 => (4, 1),
+        12 => (1, 1), 13 => (4, 4), 14 => (4, 1), 15 => (4, 1), 16 => (4, 4), 17 => (4, 4), 18 => (4, 4), 19 => (4, 4), 20 => (4, 3), 23 => (4, 4), 26 => (4, 1), 27 => (4, 1), 28 => (4, 1), 29 => (4, 4), 30 => (4, 4), _ => return -1 }
+    let n = s.len() / a
+    if s.len() != n * a || d.len() != n * b || w == 0 || n % w != 0 { return -1 }
+    if table.len() != (match how { 2 | 13 => 1024u64, 12 => 256u64, 23 => n, _ => table.len() }) { return -1 }
+    match how {
+        0 => gray_out(s, mut d),
+        1 => one_byte(s, mut d, 4),
+        2 => through4(s, mut d, table),
+        3 => {
+            let m = std.simd.u32x8.splat(0xff000000u32); let i: u64 = 0; let e = n * 4
+            while i + 32 <= e { (std.simd.u32x8.load(s, i) | m).store(mut d, i); i += 32 }
+            while i < e { d[i] = s[i]; d[i + 1] = s[i + 1]; d[i + 2] = s[i + 2]; d[i + 3] = 255u8; i += 4 }
+        },
+        4 => three_out(s, mut d, false),
+        20 => three_out(s, mut d, true),
+        5 => {
+            let m = std.simd.u8x16.from_array([0, 1, 2, 16, 3, 4, 5, 16, 6, 7, 8, 16, 9, 10, 11, 16])
+            let f = std.simd.u8x16.from_array([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]); let i: u64 = 0
+            while i + 6 <= n { (std.simd.u8x16.swizzle(std.simd.u8x16.load(s, i * 3), m) | f).store(mut d, i * 4); i += 4 }
+            while i < n { d[i * 4] = s[i * 3]; d[i * 4 + 1] = s[i * 3 + 1]; d[i * 4 + 2] = s[i * 3 + 2]; d[i * 4 + 3] = 255u8; i += 1 }
+        },
+        6 => for i in 0..n { d[i * 2] = s[i * 4]; d[i * 2 + 1] = s[i * 4 + 3] },
+        7 => for i in 0..n { let v = s[i * 2]; d[i * 4] = v; d[i * 4 + 1] = v; d[i * 4 + 2] = v; d[i * 4 + 3] = s[i * 2 + 1] },
+        8 => dither(s, mut d, w),
+        9 => {
+            let m = std.simd.u8x32.splat(128u8); let i: u64 = 0
+            while i + 32 <= n { let v = std.simd.u8x32.load(s, i); std.simd.u8x32.select(std.simd.u8x32.max(v, m) == v, std.simd.u8x32.splat(255u8), bzero()).store(mut d, i); i += 32 }
+            while i < n { d[i] = if s[i] >= 128u8 { 255u8 } else { 0u8 }; i += 1 }
+        },
+        10 => one_byte(s, mut d, 0),
+        14 => one_byte(s, mut d, 1),
+        15 => one_byte(s, mut d, 2),
+        11 => one_byte(s, mut d, 3),
+        26 => one_byte(s, mut d, 5),
+        27 => one_byte(s, mut d, 6),
+        28 => one_byte(s, mut d, 7),
+        29 => to_hsv(s, mut d),
+        30 => from_hsv(s, mut d),
+        12 => through1(s, mut d, table),
+        13 => through3(s, mut d, table),
+        16 => gray_four(s, mut d, 0xff000000u32),
+        17 => gray_four(s, mut d, 0u32),
+        18 => premultiply(s, mut d),
+        19 => { copy(mut d, s); unpremultiply(mut d) },
+        _ => { // 23
+            let i: u64 = 0; let low = std.simd.u32x8.splat(0xffffffu32); let high = std.simd.u32x8.splat(0xff000000u32)
+            while i + 8 <= n { ((std.simd.u32x8.load(s, i * 4) & low) | (b_u(four_each(table, i)) & high)).store(mut d, i * 4); i += 8 }
+            while i < n { d[i * 4] = s[i * 4]; d[i * 4 + 1] = s[i * 4 + 1]; d[i * 4 + 2] = s[i * 4 + 2]; d[i * 4 + 3] = table[i]; i += 1 }
+        },
+    }
+    1
+}
+
+/// Three or four planes to four bytes a pixel; solid without a fourth.
+@export("bp_merge")
+pub fn bp_merge(r: [u8], g: [u8], b: [u8], a: [u8], mut d: [u8]) -> i32 {
+    let n = r.len()
+    if g.len() != n || b.len() != n || (a.len() != n && a.len() != 0) || d.len() != n * 4 { return -1 }
+    let some = a.len() == n; let i: u64 = 0; let full = std.simd.u8x32.splat(255u8)
+    while i + 32 <= n {
+        let x = std.simd.u8x32.load(r, i); let y = std.simd.u8x32.load(g, i); let z = std.simd.u8x32.load(b, i); let q = if some { std.simd.u8x32.load(a, i) } else { full }
+        let l = b_s(lo8(x, y)); let h = b_s(hi8(x, y)); let m = b_s(lo8(z, q)); let k = b_s(hi8(z, q))
+        let p0 = b_u(s_b(lo16(l, m))); let p1 = b_u(s_b(hi16(l, m))); let p2 = b_u(s_b(lo16(h, k))); let p3 = b_u(s_b(hi16(h, k)))
+        lows(p0, p1).store(mut d, i * 4); lows(p2, p3).store(mut d, i * 4 + 32); highs(p0, p1).store(mut d, i * 4 + 64); highs(p2, p3).store(mut d, i * 4 + 96)
+        i += 32
+    }
+    while i < n { d[i * 4] = r[i]; d[i * 4 + 1] = g[i]; d[i * 4 + 2] = b[i]; d[i * 4 + 3] = if some { a[i] } else { 255u8 }; i += 1 }
+    1
+}
+
+fn gray_out(s: [u8], mut d: [u8]) {
+    let n = s.len(); let i: u64 = 0; let top = std.simd.u32x8.splat(0xff000000u32)
+    while i + 8 <= n { (b_u(four_each(s, i)) | top).store(mut d, i * 4); i += 8 }
+    while i < n { let v = s[i]; d[i * 4] = v; d[i * 4 + 1] = v; d[i * 4 + 2] = v; d[i * 4 + 3] = 255u8; i += 1 }
+}
+@inline(always)
+fn pairs16(a: i32, b: i32) -> simd<i16, 16> { let x = a.to_i16(); let y = b.to_i16(); std.simd.i16x16.from_array([x, y, x, y, x, y, x, y, x, y, x, y, x, y, x, y]) }
+
+/// One byte for every four. `what`: 0-3 that byte, 4 gray, 5 gray by thousandths, 6 whether that is 128 or more, 7 whether all four are zero.
+@inline(always)
+fn one_of(v: simd<u8, 32>, what: i32) -> simd<i32, 8> {
+    match what {
+        0 => nth(v, 0), 1 => nth(v, 1), 2 => nth(v, 2), 3 => nth(v, 3), 4 => gray8(v),
+        5 => u_i(((i_u(thousand8(v)) >> 3) * std.simd.u32x8.splat(67109u32)) >> 23),
+        6 => std.simd.i32x8.select(std.simd.i32x8.max(thousand8(v), std.simd.i32x8.splat(127999)) == std.simd.i32x8.splat(127999), std.simd.i32x8.splat(0), std.simd.i32x8.splat(255)),
+        _ => std.simd.i32x8.select(b_i(v) == std.simd.i32x8.splat(0), std.simd.i32x8.splat(255), std.simd.i32x8.splat(0)),
+    }
+}
+@inline(always)
+fn one_loop(s: [u8], mut d: [u8], what: i32) {
+    let n = d.len(); let i: u64 = 0
+    while i + 32 <= n {
+        bytes32(one_of(std.simd.u8x32.load(s, i * 4), what), one_of(std.simd.u8x32.load(s, i * 4 + 32), what), one_of(std.simd.u8x32.load(s, i * 4 + 64), what), one_of(std.simd.u8x32.load(s, i * 4 + 96), what)).store(mut d, i)
+        i += 32
+    }
+    while i < n {
+        let q = i * 4
+        d[i] = match what { 0 => s[q], 1 => s[q + 1], 2 => s[q + 2], 3 => s[q + 3], 4 => gray(s[q], s[q + 1], s[q + 2]), 5 => (thousand(s, q) / 1000).to_u8(),
+            6 => if thousand(s, q) >= 128000 { 255u8 } else { 0u8 }, _ => if std.bytes.load_u32_le(s, q) == 0u32 { 255u8 } else { 0u8 } }
+        i += 1
+    }
+}
+@inline(never)
+fn one_byte(s: [u8], mut d: [u8], what: i32) {
+    match what { 0 => one_loop(s, mut d, 0), 1 => one_loop(s, mut d, 1), 2 => one_loop(s, mut d, 2), 3 => one_loop(s, mut d, 3), 4 => one_loop(s, mut d, 4), 5 => one_loop(s, mut d, 5), 6 => one_loop(s, mut d, 6), _ => one_loop(s, mut d, 7) }
+}
+/// Color to gray in all three, with `top` as alpha, or with the alpha it had where `top` is 0.
+@overflow(wrap)
+fn gray_four(s: [u8], mut d: [u8], top: u32) {
+    let n = s.len() / 4; let i: u64 = 0; let high = std.simd.u32x8.splat(0xff000000u32); let t = std.simd.u32x8.splat(top)
+    while i + 8 <= n {
+        let v = std.simd.u8x32.load(s, i * 4); let g = i_u(gray8(v))
+        (g | (g << 8) | (g << 16) | (b_u(v) & high) | t).store(mut d, i * 4)
+        i += 8
+    }
+    while i < n { let v = gray(s[i * 4], s[i * 4 + 1], s[i * 4 + 2]); d[i * 4] = v; d[i * 4 + 1] = v; d[i * 4 + 2] = v; d[i * 4 + 3] = if top != 0u32 { 255u8 } else { s[i * 4 + 3] }; i += 1 }
+}
+/// Four bytes to the first three, or those three backwards.
+fn three_out(s: [u8], mut d: [u8], back: bool) {
+    let n = s.len() / 4; let i: u64 = 0
+    let m = if back { std.simd.u8x16.from_array([2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 16, 16, 16, 16]) } else { std.simd.u8x16.from_array([0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, 16, 16, 16, 16]) }
+    while i + 6 <= n { std.simd.u8x16.swizzle(std.simd.u8x16.load(s, i * 4), m).store(mut d, i * 3); i += 4 }
+    while i < n { d[i * 3] = s[i * 4 + (if back { 2u64 } else { 0u64 })]; d[i * 3 + 1] = s[i * 4 + 1]; d[i * 3 + 2] = s[i * 4 + (if back { 0u64 } else { 2u64 })]; i += 1 }
+}
+
+/// A table that is two simple stretches: below `at` a byte becomes `(v & and0) ^ xor0`, from there on `(v & and1) ^ xor1`.
+/// Inverting, cutting to fewer levels, solarizing, thresholds and masks are all of this kind.
+@derive(Copy)
+struct Plain { at: u32, and0: u32, xor0: u32, and1: u32, xor1: u32 }
+/// How far a stretch from `from` goes, and its two masks. Every bit of the result is 0, 1, that bit of the byte or its opposite.
+fn stretch(t: [u8], from: u32) -> (u32, u32, u32) {
+    let zero: u32 = 255; let one: u32 = 255; let same: u32 = 255; let other: u32 = 255; let v = from
+    let and: u32 = 0; let xor: u32 = 0
+    while v < 256 {
+        let o = t[v.to_u64()].to_u32()
+        zero = zero & (255 ^ o); one = one & o; same = same & (255 ^ o ^ v); other = other & (o ^ v)
+        if (zero | one | same | other) != 255 { break }
+        let moving = 255 ^ (zero | one)
+        and = moving; xor = one | (moving & other & (255 ^ same))
+        v += 1
+    }
+    (v, and, xor)
+}
+fn plain(t: [u8]) -> Option<Plain> {
+    let (at, a0, x0) = stretch(t, 0)
+    if at == 256 { return .Some(Plain { at: 0, and0: a0, xor0: x0, and1: a0, xor1: x0 }) }
+    let (end, a1, x1) = stretch(t, at)
+    if end == 256 { .Some(Plain { at: at, and0: a0, xor0: x0, and1: a1, xor1: x1 }) } else { .None }
+}
+@inline(always)
+fn plain_loop(s: [u8], mut d: [u8], two: bool, at: simd<u8, 32>, a0: simd<u8, 32>, x0: simd<u8, 32>, a1: simd<u8, 32>, x1: simd<u8, 32>) {
+    let i: u64 = 0
+    while i + 32 <= s.len() && i + 32 <= d.len() {
+        let v = std.simd.u8x32.load(s, i); let hi = (v & a1) ^ x1
+        (if two { std.simd.u8x32.select(std.simd.u8x32.max(v, at) == v, hi, (v & a0) ^ x0) } else { hi }).store(mut d, i)
+        i += 32
+    }
+}
+@inline(always)
+fn all32(v: u32) -> simd<u8, 32> { std.simd.u8x32.splat(v.to_u8()) }
+/// One byte through a table.
+fn through1(s: [u8], mut d: [u8], table: [u8]) {
+    let n = d.len(); let i: u64 = 0; let t = [0u8; 256]
+    for k in 0..256u64 { t[k] = table[k] }
+    match plain(table) {
+        .Some(p) => {
+            if p.at == 0 { plain_loop(s, mut d, false, all32(0), all32(0), all32(0), all32(p.and1), all32(p.xor1)) } else { plain_loop(s, mut d, true, all32(p.at), all32(p.and0), all32(p.xor0), all32(p.and1), all32(p.xor1)) }
+            i = n / 32 * 32
+        },
+        .None => {
+            while i + 8 <= n {
+                let v = std.bytes.load_u64_le(s, i); let o: u64 = 0
+                o = t[v & 255].to_u64() | (t[(v >> 8) & 255].to_u64() << 8) | (t[(v >> 16) & 255].to_u64() << 16) | (t[(v >> 24) & 255].to_u64() << 24)
+                o = o | (t[(v >> 32) & 255].to_u64() << 32) | (t[(v >> 40) & 255].to_u64() << 40) | (t[(v >> 48) & 255].to_u64() << 48) | (t[v >> 56].to_u64() << 56)
+                std.bytes.store_u64_le_slice(mut d, i, o); i += 8
+            }
+        },
+    }
+    while i < n { d[i] = t[s[i].to_u64()]; i += 1 }
+}
+/// Every byte of four through its own table.
+fn through3(s: [u8], mut d: [u8], table: [u8]) {
+    let n = d.len(); let i: u64 = 0
+    let at = [0u8; 32]; let a0 = [0u8; 32]; let x0 = [0u8; 32]; let a1 = [0u8; 32]; let x1 = [0u8; 32]; let all = true; let two = false
+    for c in 0..4u64 { match plain(table[c * 256..c * 256 + 256]) {
+        .Some(p) => { two = two || p.at != 0; for k in 0..8u64 { let q = k * 4 + c; at[q] = p.at.to_u8(); a0[q] = p.and0.to_u8(); x0[q] = p.xor0.to_u8(); a1[q] = p.and1.to_u8(); x1[q] = p.xor1.to_u8() } },
+        .None => { all = false },
+    } }
+    if all {
+        if two { plain_loop(s, mut d, true, std.simd.u8x32.from_array(at), std.simd.u8x32.from_array(a0), std.simd.u8x32.from_array(x0), std.simd.u8x32.from_array(a1), std.simd.u8x32.from_array(x1)) } else { plain_loop(s, mut d, false, std.simd.u8x32.from_array(at), std.simd.u8x32.from_array(a0), std.simd.u8x32.from_array(x0), std.simd.u8x32.from_array(a1), std.simd.u8x32.from_array(x1)) }
+        i = n / 32 * 32
+    } else {
+        let r = [0u32; 256]; let g = [0u32; 256]; let b = [0u32; 256]; let a = [0u32; 256]
+        for k in 0..256u64 { r[k] = table[k].to_u32(); g[k] = table[k + 256].to_u32() << 8; b[k] = table[k + 512].to_u32() << 16; a[k] = table[k + 768].to_u32() << 24 }
+        let kept = true
+        for k in 0..256u64 { if table[k + 768].to_u64() != k { kept = false } }
+        while kept && i + 8 <= n { // The fourth byte stays as it is.
+            let q = s[i..i + 8]
+            let x = r[q[0].to_u64()] | g[q[1].to_u64()] | b[q[2].to_u64()] | (q[3].to_u32() << 24); let y = r[q[4].to_u64()] | g[q[5].to_u64()] | b[q[6].to_u64()] | (q[7].to_u32() << 24)
+            std.bytes.store_u32_le_slice(mut d, i, x); std.bytes.store_u32_le_slice(mut d, i + 4, y); i += 8
+        }
+        while i + 8 <= n {
+            let v = std.bytes.load_u64_le(s, i)
+            let p = r[v & 255] | g[(v >> 8) & 255] | b[(v >> 16) & 255] | a[(v >> 24) & 255]
+            let q = r[(v >> 32) & 255] | g[(v >> 40) & 255] | b[(v >> 48) & 255] | a[v >> 56]
+            std.bytes.store_u64_le_slice(mut d, i, p.to_u64() | (q.to_u64() << 32)); i += 8
+        }
+    }
+    while i < n { d[i] = table[(i & 3) * 256 + s[i].to_u64()]; i += 1 }
+}
+/// One byte to the four its table holds.
+fn through4(s: [u8], mut d: [u8], table: [u8]) {
+    let n = s.len(); let i: u64 = 0; let t = [0u32; 256]
+    for k in 0..256u64 { t[k] = std.bytes.load_u32_le(table, k * 4) }
+    while i + 8 <= n {
+        let v = std.bytes.load_u64_le(s, i)
+        for k in 0..4u64 { let u = v >> (k * 16); std.bytes.store_u64_le_slice(mut d, (i + k * 2) * 4, t[u & 255].to_u64() | (t[(u >> 8) & 255].to_u64() << 32)) }
+        i += 8
+    }
+    while i < n { std.bytes.store_u32_le_slice(mut d, i * 4, t[s[i].to_u64()]); i += 1 }
+}
+
+/// Counts each value of each of the first `kinds` bytes of a pixel, where the mask is not 0. Neighbors go to different tables, so that
+/// a run of one color doesn't wait for its own count; the tables aren't a round 4,096 bytes apart, which the processor would mistake for the same place.
+@export("bp_histogram")
+pub fn bp_histogram(s: [u8], px: u64, kinds: u64, mask: [u8], mut out: [u32]) -> i32 {
+    if px == 0 || px > 4 || kinds == 0 || kinds > px || s.len() % px != 0 || out.len() != px * 256 { return -1 }
+    let n = s.len() / px
+    if mask.len() != 0 && mask.len() != n { return -1 }
+    let i: u64 = 0
+    if px == 4 && mask.len() == 0 {
+        let t = [0u32; 4352]
+        i = if kinds == 4 { count4(s, mut t, true) } else { count4(s, mut t, false) }
+        for k in 0..kinds * 256 { out[k] = t[k] + t[k + 1104] + t[k + 2208] + t[k + 3312] }
+    } else if px == 1 && mask.len() == 0 {
+        let t = [0u32; 2304]
+        while i + 8 <= n {
+            let v = std.bytes.load_u64_le(s, i)
+            for k in 0..8u64 { t[k * 272 + ((v >> (k * 8)) & 255)] += 1 }
+            i += 8
+        }
+        for k in 0..256u64 { for j in 0..8u64 { out[k] += t[j * 272 + k] } }
+    } else if px == 1 || px == 4 {
+        let t = [0u32; 4352]
+        i = if px == 1 { count_masked(s, mask, mut t, 1, 1) } else if kinds == 4 { count_masked(s, mask, mut t, 4, 4) } else { count_masked(s, mask, mut t, 4, 3) }
+        for k in 0..kinds * 256 { out[k] = t[k] + t[k + 1104] + t[k + 2208] + t[k + 3312] }
+    }
+    while i < n { if mask.len() == 0 || mask[i] != 0u8 { for k in 0..kinds { out[k * 256 + s[i * px + k].to_u64()] += 1 } }; i += 1 }
+    1
+}
+@inline(always) @overflow(wrap)
+fn count4(s: [u8], mut t: [u32; 4352], alpha: bool) -> u64 {
+    let n = s.len() / 4; let i: u64 = 0
+    while i + 4 <= n {
+        let q = s[i * 4..i * 4 + 16]
+        let v0 = std.bytes.load_u32_le(q, 0).to_u64(); t[0 + (v0 & 255)] += 1; t[256 + ((v0 >> 8) & 255)] += 1; t[512 + q[2].to_u64()] += 1
+        let v1 = std.bytes.load_u32_le(q, 4).to_u64(); t[1104 + (v1 & 255)] += 1; t[1360 + ((v1 >> 8) & 255)] += 1; t[1616 + q[6].to_u64()] += 1
+        let v2 = std.bytes.load_u32_le(q, 8).to_u64(); t[2208 + (v2 & 255)] += 1; t[2464 + ((v2 >> 8) & 255)] += 1; t[2720 + q[10].to_u64()] += 1
+        let v3 = std.bytes.load_u32_le(q, 12).to_u64(); t[3312 + (v3 & 255)] += 1; t[3568 + ((v3 >> 8) & 255)] += 1; t[3824 + q[14].to_u64()] += 1
+        if alpha { t[768 + q[3].to_u64()] += 1; t[1872 + q[7].to_u64()] += 1; t[2976 + q[11].to_u64()] += 1; t[4080 + q[15].to_u64()] += 1 }
+        i += 4
+    }
+    i
+}
+@inline(always) @overflow(wrap)
+fn count_masked(s: [u8], mask: [u8], mut t: [u32; 4352], px: u64, kinds: u64) -> u64 {
+    let n = mask.len(); let i: u64 = 0
+    while i + 4 <= n {
+        for j in 0..4u64 {
+            let one = if mask[i + j] != 0u8 { 1u32 } else { 0u32 }
+            for k in 0..kinds { t[j * 1104 + k * 256 + s[(i + j) * px + k].to_u64()] += one }
+        }
+        i += 4
+    }
+    i
+}
+/// The smallest and largest value of each byte of a pixel of one or four: four smallest, then four largest.
+@export("bp_extrema")
+pub fn bp_extrema(s: [u8], px: u64, mut out: [u32]) -> i32 {
+    if (px != 1 && px != 4) || s.len() % px != 0 || s.len() == 0 || out.len() != 8 { return -1 }
+    let low = std.simd.u8x32.splat(255u8); let high = bzero(); let i: u64 = 0; let n = s.len()
+    while i + 32 <= n { let v = std.simd.u8x32.load(s, i); low = std.simd.u8x32.min(low, v); high = std.simd.u8x32.max(high, v); i += 32 }
+    let a = low.to_array(); let b = high.to_array()
+    for k in 0..4u64 { out[k] = 255u32; out[k + 4] = 0u32 }
+    for k in 0..32u64 { let c = k % px; out[c] = std.num.min<u32>(out[c], a[k].to_u32()); out[c + 4] = std.num.max<u32>(out[c + 4], b[k].to_u32()) }
+    while i < n { let c = i % px; out[c] = std.num.min<u32>(out[c], s[i].to_u32()); out[c + 4] = std.num.max<u32>(out[c + 4], s[i].to_u32()); i += 1 }
+    1
+}
+
+/// Red, green, blue to hue, saturation, value, as Pillow (and Python's colorsys) work them out. The top byte becomes 255.
+@inline(never)
+fn to_hsv(s: [u8], mut d: [u8]) {
+    let n = s.len() / 32 * 32; let i: u64 = 0
+    while i < n { hsv8(std.simd.u32x8.load(s, i)).store(mut d, i); i += 32 }
+    if i < s.len() { let t = [0u8; 32]; copy(mut t[0..s.len() - i], s[i..]); let r = [0u8; 32]; hsv8(std.simd.u32x8.load(t, 0)).store(mut r, 0); copy(mut d[i..], r[0..s.len() - i]) }
+}
+@inline(always)
+@overflow(wrap)
+fn hsv8(v: simd<u32, 8>) -> simd<u32, 8> {
+    let low = std.simd.u32x8.splat(255u32); let one = std.simd.i32x8.splat(1); let nil = std.simd.i32x8.splat(0)
+    let r = u_i(v & low); let g = u_i((v >> 8) & low); let b = u_i((v >> 16) & low)
+    let top = std.simd.i32x8.max(r, std.simd.i32x8.max(g, b)); let c = top - std.simd.i32x8.min(r, std.simd.i32x8.min(g, b))
+    // Sixths of the way round, times c: from red, from green or from blue, whichever is strongest.
+    let h = std.simd.i32x8.select(top == r, g - b, std.simd.i32x8.select(top == g, c + c + b - r, (c << 2) + r - g))
+    h = std.simd.i32x8.select(h < nil, h + (c << 2) + c + c, h)
+    let e = std.simd.i32x8.to_f32(h) * std.simd.f32x8.splat(42.5f32) / std.simd.i32x8.to_f32(std.simd.i32x8.max(c, one)); let q = std.simd.f32x8.to_i32(e)
+    // Where the hue comes to a whole number, Pillow's rounding on the way there leaves some of them just below it, and always the same ones.
+    let odd = q & one; let four = q & std.simd.i32x8.splat(3)
+    let less = (between(q, 1, 31) | (between(q, 88, 104) & same8(four, 0)) | (between(q, 129, 149) & same8(odd, 1)) | (between(q, 153, 209) & same8(four, 1)) | same8(q, 176) | same8(q, 184)) & std.simd.i32x8.select(std.simd.i32x8.to_f32(q) == e, one, nil)
+    let w = std.simd.f32x8.to_i32(std.simd.i32x8.to_f32(c) * std.simd.f32x8.splat(255.0f32) / std.simd.i32x8.to_f32(std.simd.i32x8.max(top, one)))
+    i_u((q - less) | (w << 8) | (top << 16)) | std.simd.u32x8.splat(0xff000000u32)
+}
+@inline(always)
+fn between(v: simd<i32, 8>, a: i32, b: i32) -> simd<i32, 8> { std.simd.i32x8.select(std.simd.i32x8.min(std.simd.i32x8.max(v, std.simd.i32x8.splat(a)), std.simd.i32x8.splat(b)) == v, std.simd.i32x8.splat(1), std.simd.i32x8.splat(0)) }
+@inline(always)
+fn same8(v: simd<i32, 8>, a: i32) -> simd<i32, 8> { std.simd.i32x8.select(v == std.simd.i32x8.splat(a), std.simd.i32x8.splat(1), std.simd.i32x8.splat(0)) }
+/// And back.
+@inline(never)
+fn from_hsv(s: [u8], mut d: [u8]) {
+    let i: u64 = 0
+    while i + 4 <= s.len() {
+        let v = s[i + 2]; let r = v; let g = v; let b = v
+        if s[i + 1] != 0u8 {
+            let fh = (s[i].to_f32().to_f64() * 6.0 / 255.0).to_f32(); let k = fh.to_i32(); let f = fh - k.to_f32(); let fs = (s[i + 1].to_f32().to_f64() / 255.0).to_f32(); let x = v.to_f32().to_f64()
+            let p = near8(x * (1.0 - fs.to_f64())); let q = near8(x * (1.0 - (fs * f).to_f64())); let t = near8(x * (1.0 - fs.to_f64() * (1.0 - f.to_f64())))
+            match k % 6 { 0 => { g = t; b = p }, 1 => { r = q; b = p }, 2 => { r = p; b = t }, 3 => { r = p; g = q }, 4 => { r = t; g = p }, _ => { g = p; b = q } }
+        }
+        d[i] = r; d[i + 1] = g; d[i + 2] = b; d[i + 3] = 255u8; i += 4
+    }
+}
+@inline(always)
+fn near8(v: f64) -> u8 { (v.to_f32().to_f64() + 0.5).to_i32().to_u8() }

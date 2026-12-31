@@ -1,0 +1,413 @@
+namespace bpil
+
+/// The same, laid out for going across four rows at a time. Pixels are taken in pairs, and every output has `pairs` of them, from an even pixel on; some weigh nothing.
+/// Outputs go in groups of `chunk`. A group reads `size` bytes of a row from `from` on, which are first turned into 16-bit numbers in `room`; `at` says where in there an output starts.
+struct Fours { pairs: u64, chunk: u64, from: Vec<u32>, size: Vec<u32>, at: Vec<u32>, hi: Vec<u32>, lo: Vec<u32>, bias: Vec<i32>, s: u32, near: i32, dw: u64, busy: u64, room: Vec<u8> }
+/// Up to this many pairs the loops are unrolled, and a group's pixels take up to `NEAR` bytes in `room`.
+const UNROLLED: u64 = 8
+const NEAR: u64 = 8192
+@overflow(wrap)
+fn duo(a: i16, b: i16) -> u32 { bits16(a).to_u32() | (bits16(b).to_u32() << 16) }
+/// Weights in twos; with `skip` the first one is alone, after a zero. Zeros follow the weights.
+@inline(always)
+@overflow(wrap)
+fn two_by_two(w: [i16], skip: u64, mut d: [u32]) {
+    let n = d.len(); if n == 0 || w.len() < n * 2 { return }
+    if skip == 0 { for j in 0..n { d[j] = duo(w[j * 2], w[j * 2 + 1]) } } else { d[0] = duo(0i16, w[0]); for j in 1..n { d[j] = duo(w[j * 2 - 1], w[j * 2]) } }
+}
+fn fours_of(c: Weights, sw: u64, dw: u64) -> Fours {
+    let pairs: u64 = 1; let n = (dw + 3) / 4 * 4; let last = dw - 1
+    for x in 0..dw { pairs = std.num.max<u64>(pairs, (c.start[x] % 2 + c.count[x] + 1) / 2) }
+    // As many outputs to a group as keep its pixels close by.
+    let each = (sw + dw - 1) / dw; let chunk: u64 = 128; while chunk > (if pairs > UNROLLED { 8 } else { 4 }) && (chunk * each + 8) * 32 > NEAR { chunk = chunk / 2 }
+    let groups = (n + chunk - 1) / chunk; let most: u64 = 0
+    let r = Fours { pairs, chunk, from: Vec.filled(groups, 0u32), size: Vec.filled(groups, 0u32), at: Vec.filled(n, 0u32), hi: Vec.filled(n * pairs, 0u32), lo: Vec.filled(n * pairs, 0u32), bias: Vec.filled(n, 0i32), s: c.s, near: c.near, dw, busy: 0, room: [] }
+    for g in 0..groups {
+        // Weights that round to nothing are left out, so the first pixel isn't always the first output's.
+        let x = g * chunk; let i = std.num.min<u64>(x, last); let low = c.start[i]; let high: u64 = 0; for k in i..std.num.min<u64>(x + chunk, dw) { low = std.num.min<u64>(low, c.start[k]); high = std.num.max<u64>(high, c.start[k] + c.count[k]) }
+        let from = low / 2; let size = (high + 1) / 2 - from; r.from[g] = (from * 8).to_u32(); r.size[g] = (std.num.min<u64>(sw * 4, (from + size) * 8) - from * 8).to_u32(); most = std.num.max<u64>(most, size)
+        for x in x..std.num.min<u64>(x + chunk, n) {
+            let i = std.num.min<u64>(x, last); r.at[x] = (c.start[i] / 2 * 64 - from * 64).to_u32(); r.bias[x] = c.bias[i]
+            two_by_two(c.hi[i * c.kmax..(i + 1) * c.kmax], c.start[i] % 2, mut r.hi[x * pairs..(x + 1) * pairs]); two_by_two(c.lo[i * c.kmax..(i + 1) * c.kmax], c.start[i] % 2, mut r.lo[x * pairs..(x + 1) * pairs])
+        }
+    }
+    if pairs > UNROLLED { r.room = Vec.filled(most * 64 + pairs * 64 + 256, 0u8) }
+    r
+}
+
+@inline(always)
+fn join_two(a: [u8], b: [u8], x: u64) -> simd<u8, 32> { let t = [0u8; 32]; std.simd.u8x16.load(a, x).store(mut t, 0); std.simd.u8x16.load(b, x).store(mut t, 16); std.simd.u8x32.load(t, 0) }
+@inline(always)
+fn pair_of(w: u32) -> simd<i16, 16> { let t = [0u8; 32]; std.simd.u32x8.splat(w).store(mut t, 0); std.simd.i16x16.load(t, 0) }
+/// Four vectors as bytes, each half in order, kept between 0 and 255. `nil` is zeros, but the compiler can't tell; otherwise it takes this apart into slower steps.
+@inline(always)
+fn squeeze(v: [simd<i32, 8>; 4], nil: simd<u8, 32>) -> simd<u8, 32> { packus(packs(v[0], v[1]) | b_s(nil), packs(v[2], v[3]) | b_s(nil)) }
+@inline(always)
+fn apart(v: simd<u8, 32>, mut d: [u8], gap: u64, at: u64) { let t = [0u8; 32]; v.store(mut t, 0); std.simd.u8x16.load(t, 0).store(mut d, at); std.simd.u8x16.load(t, 16).store(mut d, gap + at) }
+/// Two rows as 16-bit numbers, two pixels of each at a time, channel by channel: red red green green and so on, 32 bytes to a pair of pixels, and 32 left out before the next.
+@inline(never)
+fn in_pairs(p: [u8], q: [u8], mix: [simd<u8, 32>; 3], mut d: [u8]) {
+    let n = p.len(); let i: u64 = 0; if q.len() != n || d.len() < n * 8 + 128 { return }
+    while i < n {
+        let u = if i + 16 <= n { join_two(p, q, i) } else { let s = [0u8; 16]; let t = [0u8; 16]; copy(mut s[0..n - i], p[i..n]); copy(mut t[0..n - i], q[i..n]); join_two(s, t, 0) }
+        std.simd.u8x32.swizzle(u, mix[0]).store(mut d, i * 8); std.simd.u8x32.swizzle(u, mix[1]).store(mut d, i * 8 + 64); i += 16
+    }
+}
+/// The sums of one output for four rows, two side by side in each half of the result: `r` holds its pairs of pixels, `w` their weights.
+@inline(always)
+@overflow(wrap)
+fn few_sum(r: [u8], at: u64, w: [u32], pairs: u64, first: simd<i32, 8>) -> (simd<i32, 8>, simd<i32, 8>) {
+    let v = first; let u = first
+    if pairs > UNROLLED {
+        let r = r[at..][..pairs * 64]; let w = w[0..pairs]; let k: u64 = 0; let x = std.simd.i32x8.splat(0); let y = x
+        while k + 2 <= pairs {
+            let e = r[k * 64..][..128]; let f = w[k..][..2]; let g = pair_of(f[0]); let h = pair_of(f[1]); v = v + std.simd.i16x16.madd(std.simd.i16x16.load(e, 0), g); u = u + std.simd.i16x16.madd(std.simd.i16x16.load(e, 32), g)
+            x = x + std.simd.i16x16.madd(std.simd.i16x16.load(e, 64), h); y = y + std.simd.i16x16.madd(std.simd.i16x16.load(e, 96), h); k += 2
+        }
+        if k < pairs { let g = pair_of(w[k]); v = v + std.simd.i16x16.madd(std.simd.i16x16.load(r, k * 64), g); u = u + std.simd.i16x16.madd(std.simd.i16x16.load(r, k * 64 + 32), g) }
+        return (v + x, u + y)
+    }
+    for k in 0..pairs { let g = pair_of(w[k]); v = v + std.simd.i16x16.madd(std.simd.i16x16.load(r, at + k * 64), g); u = u + std.simd.i16x16.madd(std.simd.i16x16.load(r, at + k * 64 + 32), g) }
+    (v, u)
+}
+/// The same with every bit of the weights, as whole levels: `h` has the top ones, `l` the low ones.
+@inline(always)
+@overflow(wrap)
+fn few_both(r: [u8], at: u64, h: [u32], l: [u32], pairs: u64, s: i32) -> (simd<i32, 8>, simd<i32, 8>) {
+    let v = std.simd.i32x8.splat(0); let u = v; let x = std.simd.i32x8.splat(2097152); let y = x; let r = r[at..][..pairs * 64]
+    for k in 0..pairs {
+        let e = std.simd.i16x16.load(r, k * 64); let f = std.simd.i16x16.load(r, k * 64 + 32); let g = pair_of(h[k]); let m = pair_of(l[k])
+        v = v + std.simd.i16x16.madd(e, g); u = u + std.simd.i16x16.madd(f, g); x = x + std.simd.i16x16.madd(e, m); y = y + std.simd.i16x16.madd(f, m)
+    }
+    (((v << s) + x) >> 22, ((u << s) + y) >> 22)
+}
+/// What the low sums start from: half a level, less the start that the top ones had.
+@inline(always)
+@overflow(wrap)
+fn start_low(o: i32, s: i32) -> simd<i32, 8> { std.simd.i32x8.splat(2097152 - (o << s)) }
+/// Where an output's pixels start. With few pairs the mask changes nothing, but it shows the compiler that they lie inside.
+@inline(always)
+fn set_in(at: u32, pairs: u64) -> u64 { if pairs <= UNROLLED { (at & 8128).to_u64() } else { at.to_u64() } }
+@inline(always)
+fn least(v: [simd<i32, 8>; 4], cut: simd<i32, 8>) -> simd<i32, 8> { std.simd.i32x8.min(std.simd.i32x8.min(v[0] & cut, v[1] & cut), std.simd.i32x8.min(v[2] & cut, v[3] & cut)) }
+/// Four outputs of two rows, the second `gap` further on; the last ones may not fill 16 bytes.
+@inline(always)
+fn put_four(z: simd<u8, 32>, dw: u64, mut d: [u8], gap: u64, o: u64) {
+    if o + 16 <= dw * 4 { apart(z, mut d, gap, o) } else { let t = [0u8; 32]; z.store(mut t, 0); let k = dw * 4 - o; copy(mut d[o..o + k], t[0..k]); copy(mut d[gap + o..gap + o + k], t[16..16 + k]) }
+}
+/// Four rows across, to bytes, each `gap` after the one before. Returns how many of the fours needed the low bits.
+/// `pairs` is a plain number at every call but one, so that the sums unroll.
+@inline(always)
+@overflow(wrap)
+fn across_some(rows: [[u8]; 4], mut c: Fours, pairs: u64, mix: [simd<u8, 32>; 3], mut near_by: [u8], mut d: [u8], gap: u64, full: bool) -> u64 {
+    let by = (22 - c.s).to_i32(); let s = c.s.to_i32(); let cut = std.simd.i32x8.splat((1i32 << by) - 1); let near = std.simd.i32x8.splat(c.near); let redone: u64 = 0; let fours = (c.dw + 3) / 4; let g: u64 = 0; let each = c.chunk / 4
+    while g * each < fours {
+        let from = c.from[g].to_u64(); let to = from + c.size[g].to_u64()
+        if pairs <= UNROLLED { in_pairs(rows[0][from..to], rows[1][from..to], mix, mut near_by); in_pairs(rows[2][from..to], rows[3][from..to], mix, mut near_by[32..]) }
+        else { in_pairs(rows[0][from..to], rows[1][from..to], mix, mut c.room); in_pairs(rows[2][from..to], rows[3][from..to], mix, mut c.room[32..]) }
+        let first = g * each; let n = std.num.min<u64>(each, fours - first); let at = c.at[first * 4..][..n * 4]; let hi = c.hi[first * 4 * pairs..][..n * 4 * pairs]; let lo = c.lo[first * 4 * pairs..][..n * 4 * pairs]; let bias = c.bias[first * 4..][..n * 4]
+        let r = if pairs <= UNROLLED { near_by[0..NEAR + UNROLLED * 64] } else { c.room[0..] }
+        for b in 0..n {
+            let t = at[b * 4..][..4]; let o = bias[b * 4..][..4]; let h = hi[b * 4 * pairs..][..4 * pairs]; let v = [near; 4]; let u = v; let sure = false
+            if !full {
+                let e = few_sum(r, set_in(t[0], pairs), h[0..pairs], pairs, std.simd.i32x8.splat(o[0])); let f = few_sum(r, set_in(t[1], pairs), h[pairs..][..pairs], pairs, std.simd.i32x8.splat(o[1]))
+                let x = few_sum(r, set_in(t[2], pairs), h[2 * pairs..][..pairs], pairs, std.simd.i32x8.splat(o[2])); let y = few_sum(r, set_in(t[3], pairs), h[3 * pairs..][..pairs], pairs, std.simd.i32x8.splat(o[3]))
+                v = [e.0, f.0, x.0, y.0]; u = [e.1, f.1, x.1, y.1]
+                sure = std.simd.boolx8.bitmask(std.simd.i32x8.min(least(v, cut), least(u, cut)) < near) == 0
+            }
+            if !sure {
+                let l = lo[b * 4 * pairs..][..4 * pairs]; redone += 1
+                if full {
+                    let e = few_both(r, set_in(t[0], pairs), h[0..pairs], l[0..pairs], pairs, s); let f = few_both(r, set_in(t[1], pairs), h[pairs..][..pairs], l[pairs..][..pairs], pairs, s)
+                    let x = few_both(r, set_in(t[2], pairs), h[2 * pairs..][..pairs], l[2 * pairs..][..pairs], pairs, s); let y = few_both(r, set_in(t[3], pairs), h[3 * pairs..][..pairs], l[3 * pairs..][..pairs], pairs, s)
+                    v = [e.0, f.0, x.0, y.0]; u = [e.1, f.1, x.1, y.1]
+                } else {
+                    // The sums of the top bits are there already, with `o` in them.
+                    let e = few_sum(r, set_in(t[0], pairs), l[0..pairs], pairs, start_low(o[0], s)); let f = few_sum(r, set_in(t[1], pairs), l[pairs..][..pairs], pairs, start_low(o[1], s))
+                    let x = few_sum(r, set_in(t[2], pairs), l[2 * pairs..][..pairs], pairs, start_low(o[2], s)); let y = few_sum(r, set_in(t[3], pairs), l[3 * pairs..][..pairs], pairs, start_low(o[3], s))
+                    v = [((v[0] << s) + e.0) >> 22, ((v[1] << s) + f.0) >> 22, ((v[2] << s) + x.0) >> 22, ((v[3] << s) + y.0) >> 22]; u = [((u[0] << s) + e.1) >> 22, ((u[1] << s) + f.1) >> 22, ((u[2] << s) + x.1) >> 22, ((u[3] << s) + y.1) >> 22]
+                }
+            } else { v = [v[0] >> by, v[1] >> by, v[2] >> by, v[3] >> by]; u = [u[0] >> by, u[1] >> by, u[2] >> by, u[3] >> by] }
+            put_four(squeeze(v, mix[2]), c.dw, mut d, gap, (first + b) * 16); put_four(squeeze(u, mix[2]), c.dw, mut d[gap * 2..], gap, (first + b) * 16)
+        }
+        g += 1
+    }
+    redone
+}
+@inline(never)
+fn across_1(rows: [[u8]; 4], mut c: Fours, mix: [simd<u8, 32>; 3], mut near_by: [u8], mut d: [u8], gap: u64) -> u64 { across_some(rows, mut c, 1, mix, mut near_by, mut d, gap, false) }
+@inline(never)
+fn across_2(rows: [[u8]; 4], mut c: Fours, mix: [simd<u8, 32>; 3], mut near_by: [u8], mut d: [u8], gap: u64) -> u64 { across_some(rows, mut c, 2, mix, mut near_by, mut d, gap, false) }
+@inline(never)
+fn across_3(rows: [[u8]; 4], mut c: Fours, mix: [simd<u8, 32>; 3], mut near_by: [u8], mut d: [u8], gap: u64) -> u64 { across_some(rows, mut c, 3, mix, mut near_by, mut d, gap, false) }
+@inline(never)
+fn across_4(rows: [[u8]; 4], mut c: Fours, mix: [simd<u8, 32>; 3], mut near_by: [u8], mut d: [u8], gap: u64) -> u64 { across_some(rows, mut c, 4, mix, mut near_by, mut d, gap, false) }
+@inline(never)
+fn across_5(rows: [[u8]; 4], mut c: Fours, mix: [simd<u8, 32>; 3], mut near_by: [u8], mut d: [u8], gap: u64) -> u64 { across_some(rows, mut c, 5, mix, mut near_by, mut d, gap, false) }
+@inline(never)
+fn across_6(rows: [[u8]; 4], mut c: Fours, mix: [simd<u8, 32>; 3], mut near_by: [u8], mut d: [u8], gap: u64) -> u64 { across_some(rows, mut c, 6, mix, mut near_by, mut d, gap, false) }
+@inline(never)
+fn across_7(rows: [[u8]; 4], mut c: Fours, mix: [simd<u8, 32>; 3], mut near_by: [u8], mut d: [u8], gap: u64) -> u64 { across_some(rows, mut c, 7, mix, mut near_by, mut d, gap, false) }
+@inline(never)
+fn across_8(rows: [[u8]; 4], mut c: Fours, mix: [simd<u8, 32>; 3], mut near_by: [u8], mut d: [u8], gap: u64) -> u64 { across_some(rows, mut c, 8, mix, mut near_by, mut d, gap, false) }
+@inline(never)
+fn across_n(rows: [[u8]; 4], mut c: Fours, mix: [simd<u8, 32>; 3], mut near_by: [u8], mut d: [u8], gap: u64, full: bool) -> u64 { let n = c.pairs; across_some(rows, mut c, n, mix, mut near_by, mut d, gap, full) }
+@inline(never)
+fn across_all_1(rows: [[u8]; 4], mut c: Fours, mix: [simd<u8, 32>; 3], mut near_by: [u8], mut d: [u8], gap: u64) -> u64 { across_some(rows, mut c, 1, mix, mut near_by, mut d, gap, true) }
+@inline(never)
+fn across_all_2(rows: [[u8]; 4], mut c: Fours, mix: [simd<u8, 32>; 3], mut near_by: [u8], mut d: [u8], gap: u64) -> u64 { across_some(rows, mut c, 2, mix, mut near_by, mut d, gap, true) }
+@inline(never)
+fn across_all_3(rows: [[u8]; 4], mut c: Fours, mix: [simd<u8, 32>; 3], mut near_by: [u8], mut d: [u8], gap: u64) -> u64 { across_some(rows, mut c, 3, mix, mut near_by, mut d, gap, true) }
+@inline(never)
+fn across_all_4(rows: [[u8]; 4], mut c: Fours, mix: [simd<u8, 32>; 3], mut near_by: [u8], mut d: [u8], gap: u64) -> u64 { across_some(rows, mut c, 4, mix, mut near_by, mut d, gap, true) }
+@inline(never)
+fn across_all_5(rows: [[u8]; 4], mut c: Fours, mix: [simd<u8, 32>; 3], mut near_by: [u8], mut d: [u8], gap: u64) -> u64 { across_some(rows, mut c, 5, mix, mut near_by, mut d, gap, true) }
+@inline(never)
+fn across_all_6(rows: [[u8]; 4], mut c: Fours, mix: [simd<u8, 32>; 3], mut near_by: [u8], mut d: [u8], gap: u64) -> u64 { across_some(rows, mut c, 6, mix, mut near_by, mut d, gap, true) }
+@inline(never)
+fn across_all_7(rows: [[u8]; 4], mut c: Fours, mix: [simd<u8, 32>; 3], mut near_by: [u8], mut d: [u8], gap: u64) -> u64 { across_some(rows, mut c, 7, mix, mut near_by, mut d, gap, true) }
+@inline(never)
+fn across_all_8(rows: [[u8]; 4], mut c: Fours, mix: [simd<u8, 32>; 3], mut near_by: [u8], mut d: [u8], gap: u64) -> u64 { across_some(rows, mut c, 8, mix, mut near_by, mut d, gap, true) }
+/// Four rows across. After rows that needed the low bits often, they are added straight away for a while.
+fn across_rows(rows: [[u8]; 4], mut c: Fours, mix: [simd<u8, 32>; 3], mut near_by: [u8], mut d: [u8], gap: u64) {
+    let r: u64 = 0; let full = c.busy > 0
+    if full { let _ = match c.pairs { 1 => across_all_1(rows, mut c, mix, mut near_by, mut d, gap), 2 => across_all_2(rows, mut c, mix, mut near_by, mut d, gap), 3 => across_all_3(rows, mut c, mix, mut near_by, mut d, gap), 4 => across_all_4(rows, mut c, mix, mut near_by, mut d, gap), 5 => across_all_5(rows, mut c, mix, mut near_by, mut d, gap), 6 => across_all_6(rows, mut c, mix, mut near_by, mut d, gap), 7 => across_all_7(rows, mut c, mix, mut near_by, mut d, gap), 8 => across_all_8(rows, mut c, mix, mut near_by, mut d, gap), _ => across_n(rows, mut c, mix, mut near_by, mut d, gap, true) } }
+    else { r = match c.pairs { 1 => across_1(rows, mut c, mix, mut near_by, mut d, gap), 2 => across_2(rows, mut c, mix, mut near_by, mut d, gap), 3 => across_3(rows, mut c, mix, mut near_by, mut d, gap), 4 => across_4(rows, mut c, mix, mut near_by, mut d, gap), 5 => across_5(rows, mut c, mix, mut near_by, mut d, gap), 6 => across_6(rows, mut c, mix, mut near_by, mut d, gap), 7 => across_7(rows, mut c, mix, mut near_by, mut d, gap), 8 => across_8(rows, mut c, mix, mut near_by, mut d, gap), _ => across_n(rows, mut c, mix, mut near_by, mut d, gap, false) } }
+    c.busy = if full { c.busy - 1 } else if r * 3 > (c.dw + 3) / 4 { 15 } else { 0 }
+}
+
+/// The order that takes eight even bytes and eight odd ones, in each half, back to where they belong, and a vector of zeros. Hidden from the compiler, which would rewrite what uses them.
+fn combing() -> [simd<u8, 32>; 2] { let t = [0u8; 32]; for i in 0..32u64 { t[i] = (i % 16 / 2 + i % 2 * 8).to_u8() }; let any = (31u64).black_box(); t[any % 32] = (15u8).black_box(); [std.simd.u8x32.load(t, 0), std.simd.u8x32.splat((0u8).black_box())] }
+@inline(always)
+@overflow(wrap)
+fn pair_sums(a: [[u8]; 8], b: [[u8]; 8], o: u64, w: [u8], pairs: u64, first: simd<i32, 8>) -> [simd<i32, 8>; 4] {
+    let p = first; let q = first; let r = first; let t = first
+    for k in 0..pairs {
+        let x = std.simd.u8x32.load(a[k], o); let y = std.simd.u8x32.load(b[k], o); let m = std.simd.i16x16.load(w, k * 64); let xe = evens(x); let ye = evens(y); let xo = odds(x); let yo = odds(y)
+        p = p + std.simd.i16x16.madd(lo16(xe, ye), m); q = q + std.simd.i16x16.madd(hi16(xe, ye), m); r = r + std.simd.i16x16.madd(lo16(xo, yo), m); t = t + std.simd.i16x16.madd(hi16(xo, yo), m)
+    }
+    [p, q, r, t]
+}
+/// Sums of `pairs` pairs of rows, 64 bytes of the result at a time; `n` is a multiple of 64. `w` holds each pair of weights eight times over: top bits, then low bits.
+/// `pairs` is a plain number at every call but one, so that the inner loop unrolls.
+@inline(always)
+@overflow(wrap)
+fn down_some(s: [u8], at: [u64], w: [u8], pairs: u64, s2: u32, bias: i32, near: i32, mut d: [u8], n: u64, comb: [simd<u8, 32>; 2]) -> u64 {
+    let by = (22 - s2).to_i32(); let cut = std.simd.i32x8.splat((1i32 << by) - 1); let close = std.simd.i32x8.splat(near); let first = std.simd.i32x8.splat(bias); let i: u64 = 0; let redone: u64 = 0; let at = at[0..pairs * 2]; let w = w[0..pairs * 64]
+    let a: [[u8]; 8] = [s[0..n]; 8]; let b = a; for k in 0..pairs { a[k] = s[at[k * 2]..][..n]; b[k] = s[at[k * 2 + 1]..][..n] }
+    while i + 64 <= n {
+        let v = pair_sums(a, b, i, w, pairs, first); let u = pair_sums(a, b, i + 32, w, pairs, first)
+        let l = std.simd.i32x8.min(std.simd.i32x8.min(v[0] & cut, v[1] & cut), std.simd.i32x8.min(v[2] & cut, v[3] & cut)); let r = std.simd.i32x8.min(std.simd.i32x8.min(u[0] & cut, u[1] & cut), std.simd.i32x8.min(u[2] & cut, u[3] & cut))
+        if std.simd.boolx8.bitmask(std.simd.i32x8.min(l, r) < close) != 0 { low_too(s, at, w, s2, mut d, i, i + 64, comb); redone += 1 } else {
+            for j in 0..4u64 { v[j] = v[j] >> by; u[j] = u[j] >> by }
+            std.simd.u8x32.swizzle(squeeze(v, comb[1]), comb[0]).store(mut d, i); std.simd.u8x32.swizzle(squeeze(u, comb[1]), comb[0]).store(mut d, i + 32)
+        }
+        i += 64
+    }
+    redone
+}
+/// The same with every bit of the weights: 32 bytes of the result.
+@inline(always)
+@overflow(wrap)
+fn pair_both(a: [[u8]; 8], b: [[u8]; 8], o: u64, w: [u8], pairs: u64, s2: i32) -> [simd<i32, 8>; 4] {
+    let p = std.simd.i32x8.splat(0); let q = p; let r = p; let t = p; let e = std.simd.i32x8.splat(2097152); let f = e; let g = e; let h = e
+    for k in 0..pairs {
+        let x = std.simd.u8x32.load(a[k], o); let y = std.simd.u8x32.load(b[k], o); let m = std.simd.i16x16.load(w, k * 64); let l = std.simd.i16x16.load(w, k * 64 + 32); let xe = evens(x); let ye = evens(y); let xo = odds(x); let yo = odds(y)
+        let u = lo16(xe, ye); p = p + std.simd.i16x16.madd(u, m); e = e + std.simd.i16x16.madd(u, l); let u = hi16(xe, ye); q = q + std.simd.i16x16.madd(u, m); f = f + std.simd.i16x16.madd(u, l)
+        let u = lo16(xo, yo); r = r + std.simd.i16x16.madd(u, m); g = g + std.simd.i16x16.madd(u, l); let u = hi16(xo, yo); t = t + std.simd.i16x16.madd(u, m); h = h + std.simd.i16x16.madd(u, l)
+    }
+    [((p << s2) + e) >> 22, ((q << s2) + f) >> 22, ((r << s2) + g) >> 22, ((t << s2) + h) >> 22]
+}
+@inline(always)
+fn full_some(s: [u8], at: [u64], w: [u8], pairs: u64, s2: u32, mut d: [u8], from: u64, to: u64, comb: [simd<u8, 32>; 2]) {
+    let at = at[0..pairs * 2]; let w = w[0..pairs * 64]; let a: [[u8]; 8] = [s[0..to]; 8]; let b = a; for k in 0..pairs { a[k] = s[at[k * 2]..][..to]; b[k] = s[at[k * 2 + 1]..][..to] }
+    let i = from; while i + 32 <= to { std.simd.u8x32.swizzle(squeeze(pair_both(a, b, i, w, pairs, s2.to_i32()), comb[1]), comb[0]).store(mut d, i); i += 32 }
+}
+/// Bytes `from` to `to` of the result with every bit of the weights; both are multiples of 32.
+@inline(never)
+fn low_too(s: [u8], at: [u64], w: [u8], s2: u32, mut d: [u8], from: u64, to: u64, comb: [simd<u8, 32>; 2]) {
+    match at.len() / 2 {
+        1 => full_some(s, at, w, 1, s2, mut d, from, to, comb),
+        2 => full_some(s, at, w, 2, s2, mut d, from, to, comb),
+        3 => full_some(s, at, w, 3, s2, mut d, from, to, comb),
+        4 => full_some(s, at, w, 4, s2, mut d, from, to, comb),
+        5 => full_some(s, at, w, 5, s2, mut d, from, to, comb),
+        6 => full_some(s, at, w, 6, s2, mut d, from, to, comb),
+        7 => full_some(s, at, w, 7, s2, mut d, from, to, comb),
+        8 => full_some(s, at, w, 8, s2, mut d, from, to, comb),
+        _ => low_many(s, at, w, s2, mut d, from, to, comb),
+    }
+}
+@inline(never)
+@overflow(wrap)
+fn low_many(s: [u8], at: [u64], w: [u8], s2: u32, mut d: [u8], from: u64, to: u64, comb: [simd<u8, 32>; 2]) {
+    let i = from
+    while i + 32 <= to {
+        let v = [std.simd.i32x8.splat(0); 4]; let u = [std.simd.i32x8.splat(2097152); 4]
+        for k in 0..at.len() / 2 {
+            let a = std.simd.u8x32.load(s, at[k * 2] + i); let b = std.simd.u8x32.load(s, at[k * 2 + 1] + i); let ae = evens(a); let be = evens(b); let ao = odds(a); let bo = odds(b); let m = std.simd.i16x16.load(w, k * 64); let l = std.simd.i16x16.load(w, k * 64 + 32)
+            let x0 = lo16(ae, be); let x1 = hi16(ae, be); let y0 = lo16(ao, bo); let y1 = hi16(ao, bo)
+            v[0] = v[0] + std.simd.i16x16.madd(x0, m); v[1] = v[1] + std.simd.i16x16.madd(x1, m); v[2] = v[2] + std.simd.i16x16.madd(y0, m); v[3] = v[3] + std.simd.i16x16.madd(y1, m)
+            u[0] = u[0] + std.simd.i16x16.madd(x0, l); u[1] = u[1] + std.simd.i16x16.madd(x1, l); u[2] = u[2] + std.simd.i16x16.madd(y0, l); u[3] = u[3] + std.simd.i16x16.madd(y1, l)
+        }
+        for j in 0..4u64 { v[j] = ((v[j] << s2.to_i32()) + u[j]) >> 22 }
+        std.simd.u8x32.swizzle(squeeze(v, comb[1]), comb[0]).store(mut d, i); i += 32
+    }
+}
+@inline(never)
+fn down_1(s: [u8], at: [u64], w: [u8], s2: u32, bias: i32, near: i32, mut d: [u8], n: u64, comb: [simd<u8, 32>; 2]) -> u64 { down_some(s, at, w, 1, s2, bias, near, mut d, n, comb) }
+@inline(never)
+fn down_2(s: [u8], at: [u64], w: [u8], s2: u32, bias: i32, near: i32, mut d: [u8], n: u64, comb: [simd<u8, 32>; 2]) -> u64 { down_some(s, at, w, 2, s2, bias, near, mut d, n, comb) }
+@inline(never)
+fn down_3(s: [u8], at: [u64], w: [u8], s2: u32, bias: i32, near: i32, mut d: [u8], n: u64, comb: [simd<u8, 32>; 2]) -> u64 { down_some(s, at, w, 3, s2, bias, near, mut d, n, comb) }
+@inline(never)
+fn down_4(s: [u8], at: [u64], w: [u8], s2: u32, bias: i32, near: i32, mut d: [u8], n: u64, comb: [simd<u8, 32>; 2]) -> u64 { down_some(s, at, w, 4, s2, bias, near, mut d, n, comb) }
+@inline(never)
+fn down_5(s: [u8], at: [u64], w: [u8], s2: u32, bias: i32, near: i32, mut d: [u8], n: u64, comb: [simd<u8, 32>; 2]) -> u64 { down_some(s, at, w, 5, s2, bias, near, mut d, n, comb) }
+@inline(never)
+fn down_6(s: [u8], at: [u64], w: [u8], s2: u32, bias: i32, near: i32, mut d: [u8], n: u64, comb: [simd<u8, 32>; 2]) -> u64 { down_some(s, at, w, 6, s2, bias, near, mut d, n, comb) }
+@inline(never)
+fn down_7(s: [u8], at: [u64], w: [u8], s2: u32, bias: i32, near: i32, mut d: [u8], n: u64, comb: [simd<u8, 32>; 2]) -> u64 { down_some(s, at, w, 7, s2, bias, near, mut d, n, comb) }
+@inline(never)
+fn down_8(s: [u8], at: [u64], w: [u8], s2: u32, bias: i32, near: i32, mut d: [u8], n: u64, comb: [simd<u8, 32>; 2]) -> u64 { down_some(s, at, w, 8, s2, bias, near, mut d, n, comb) }
+/// More than eight pairs of rows. A first look goes by the top bits, as in down_some.
+@inline(never)
+@overflow(wrap)
+fn down_n(s: [u8], at: [u64], w: [u8], s2: u32, bias: i32, near: i32, mut d: [u8], n: u64, comb: [simd<u8, 32>; 2]) -> u64 {
+    let by = (22 - s2).to_i32(); let cut = std.simd.i32x8.splat((1i32 << by) - 1); let close = std.simd.i32x8.splat(near); let first = std.simd.i32x8.splat(bias); let i: u64 = 0; let redone: u64 = 0; let pairs = at.len() / 2; let w = w[0..pairs * 64]
+    while i + 64 <= n {
+        let v = [first; 8]
+        for k in 0..pairs {
+            let x = s[at[k * 2] + i..][..64]; let y = s[at[k * 2 + 1] + i..][..64]; let m = std.simd.i16x16.load(w, k * 64)
+            for h in 0..2u64 {
+                let a = std.simd.u8x32.load(x, h * 32); let b = std.simd.u8x32.load(y, h * 32); let ae = evens(a); let be = evens(b); let ao = odds(a); let bo = odds(b); let j = h * 4
+                v[j] = v[j] + std.simd.i16x16.madd(lo16(ae, be), m); v[j + 1] = v[j + 1] + std.simd.i16x16.madd(hi16(ae, be), m); v[j + 2] = v[j + 2] + std.simd.i16x16.madd(lo16(ao, bo), m); v[j + 3] = v[j + 3] + std.simd.i16x16.madd(hi16(ao, bo), m)
+            }
+        }
+        let l = std.simd.i32x8.min(std.simd.i32x8.min(v[0] & cut, v[1] & cut), std.simd.i32x8.min(v[2] & cut, v[3] & cut)); let r = std.simd.i32x8.min(std.simd.i32x8.min(v[4] & cut, v[5] & cut), std.simd.i32x8.min(v[6] & cut, v[7] & cut))
+        if std.simd.boolx8.bitmask(std.simd.i32x8.min(l, r) < close) != 0 { low_too(s, at, w, s2, mut d, i, i + 64, comb); redone += 1 } else {
+            for j in 0..8u64 { v[j] = v[j] >> by }
+            std.simd.u8x32.swizzle(squeeze([v[0], v[1], v[2], v[3]], comb[1]), comb[0]).store(mut d, i); std.simd.u8x32.swizzle(squeeze([v[4], v[5], v[6], v[7]], comb[1]), comb[0]).store(mut d, i + 32)
+        }
+        i += 64
+    }
+    redone
+}
+/// Four rows of single bytes as one row of four-byte pixels.
+@inline(never)
+fn four_in(a: [u8], b: [u8], c: [u8], e: [u8], mut d: [u8]) {
+    let n = a.len(); let i: u64 = 0; if b.len() != n || c.len() != n || e.len() != n || d.len() < n * 4 { return }
+    while i + 32 <= n {
+        let va = std.simd.u8x32.load(a, i); let vb = std.simd.u8x32.load(b, i); let vc = std.simd.u8x32.load(c, i); let ve = std.simd.u8x32.load(e, i)
+        let x = b_s(lo8(va, vb)); let y = b_s(hi8(va, vb)); let z = b_s(lo8(vc, ve)); let w = b_s(hi8(vc, ve))
+        let p0 = s_b(lo16(x, z)); let p1 = s_b(hi16(x, z)); let p2 = s_b(lo16(y, w)); let p3 = s_b(hi16(y, w))
+        halves_lo(p0, p1).store(mut d, i * 4); halves_lo(p2, p3).store(mut d, i * 4 + 32); halves_hi(p0, p1).store(mut d, i * 4 + 64); halves_hi(p2, p3).store(mut d, i * 4 + 96)
+        i += 32
+    }
+    while i < n { d[i * 4] = a[i]; d[i * 4 + 1] = b[i]; d[i * 4 + 2] = c[i]; d[i * 4 + 3] = e[i]; i += 1 }
+}
+
+/// Output row `y` from the rows that start at `at`, `n` bytes of it.
+fn down_row(s: [u8], at: [u64], w: [u8], c: Weights, y: u64, mut d: [u8], n: u64, busy: u64, mut ends: [u8], comb: [simd<u8, 32>; 2]) -> u64 {
+    let m = n / 64 * 64; let next: u64 = 0; let f = c.bias[y]
+    if m > 0 {
+        if busy > 0 { low_too(s, at, w, c.s, mut d, 0, m, comb); next = busy - 1 } else {
+            let r = match at.len() / 2 { 1 => down_1(s, at, w, c.s, f, c.near, mut d, m, comb), 2 => down_2(s, at, w, c.s, f, c.near, mut d, m, comb), 3 => down_3(s, at, w, c.s, f, c.near, mut d, m, comb), 4 => down_4(s, at, w, c.s, f, c.near, mut d, m, comb), 5 => down_5(s, at, w, c.s, f, c.near, mut d, m, comb), 6 => down_6(s, at, w, c.s, f, c.near, mut d, m, comb), 7 => down_7(s, at, w, c.s, f, c.near, mut d, m, comb), 8 => down_8(s, at, w, c.s, f, c.near, mut d, m, comb), _ => down_n(s, at, w, c.s, f, c.near, mut d, m, comb) }
+            if r * 4 > m / 64 { next = 15 }
+        }
+    }
+    if m < n {
+        // What is left over, from copies with room for a whole piece.
+        let left = n - m; let k = at.len(); let spots: Vec<u64> = []; for j in 0..k { spots.push(64 + j * 64); copy(mut ends[64 + j * 64..64 + j * 64 + left], s[at[j] + m..at[j] + n]) }
+        let t = [0u8; 64]; low_too(ends, spots, w, c.s, mut t, 0, 64, comb); copy(mut d[m..n], t[0..left])
+    }
+    next
+}
+/// The weights of output `y` in pairs, eight times over: 32 bytes of top bits, then 32 of low bits.
+fn pair_weights(c: Weights, y: u64, mut w: [u8]) {
+    let n = c.count[y]
+    for k in 0..(n + 1) / 2 {
+        let i = y * c.kmax + k * 2; let more = k * 2 + 1 < n
+        let h = bits16(c.hi[i]).to_u32() | ((if more { bits16(c.hi[i + 1]).to_u32() } else { 0u32 }) << 16); let l = bits16(c.lo[i]).to_u32() | ((if more { bits16(c.lo[i + 1]).to_u32() } else { 0u32 }) << 16)
+        std.simd.u32x8.splat(h).store(mut w, k * 64); std.simd.u32x8.splat(l).store(mut w, k * 64 + 32)
+    }
+}
+/// Rows `y` to `y + 3` of `src` across, or those in `given` where `must` says so. Row `last` stands in for those after it.
+fn across_from(src: [u8], y: u64, row: u64, last: u64, given: [u8], must: [bool; 4], mut c: Fours, mix: [simd<u8, 32>; 3], mut near_by: [u8], mut d: [u8], gap: u64) {
+    let r: [[u8]; 4] = [src[0..0]; 4]; for k in 0..4u64 { r[k] = if must[k] { given[k * row..][..row] } else { src[std.num.min<u64>(y + k, last) * row..][..row] } }
+    across_rows(r, mut c, mix, mut near_by, mut d, gap)
+}
+/// Resizes `src` (`sw` x `sh`) to `dst` (`dw` x `dh`), `box` of it. `kind`: 1 one byte per pixel, 3 RGB in four bytes, 4 RGBA, 36 RGBA times alpha already. `work` is scratch that starts on a multiple of 64 bytes, 12,288 of them.
+@export("bp_resize")
+pub fn bp_resize(src: [u8], sw: u64, sh: u64, mut dst: [u8], dw: u64, dh: u64, filter: i32, kind: u64, box: [f64], mut work: [u8]) -> i32 {
+    let px: u64 = if kind == 1 { 1 } else { 4 }
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || sw > 1000000 || sh > 1000000 || dw > 1000000 || dh > 1000000 || src.len() != sw * sh * px || dst.len() != dw * dh * px { return -1 }
+    if box.len() != 4 || !(box[0] >= 0.0 && box[1] >= 0.0 && box[2] <= sw.to_f64() && box[3] <= sh.to_f64() && box[2] > box[0] && box[3] > box[1]) { return -1 }
+    if work.len() < 12288 { return -1 }
+    let x_too = dw != sw || box[0] != 0.0 || box[2] != dw.to_f64(); let y_too = dh != sh || box[1] != 0.0 || box[3] != dh.to_f64()
+    let multiply = kind == 4; let divide = kind == 4 || kind == 36; let row = sw * px; let out = dw * px
+    if !x_too && !y_too { copy(mut dst, src); return 1 }
+    // Pillow goes down first when the height shrinks by more than twice as many pixels as the width.
+    let down_first = !x_too || (y_too && sh > dh && (sh - dh).to_i64() > (sw.to_i64() - dw.to_i64()) * 2)
+    let m = mixers(); let comb = combing(); let mix = [m[0], m[1], comb[1]]; let cy = weights(sh, dh, filter, box[1], box[3]); let cx = fours_of(weights(sw, dw, filter, box[0], box[2]), sw, dw); let busy: u64 = 0
+    let w: Vec<u8> = Vec.filled((cy.most + 1) / 2 * 64, 0u8); let at: Vec<u64> = Vec.filled((cy.most + 1) / 2 * 2, 0u64); let ends: Vec<u8> = Vec.filled(at.len() * 64 + 64, 0u8)
+    // Rows go across four at a time, four bytes to a pixel; so gray ones go sixteen rows at a time.
+    let batch: u64 = if px == 1 { 16 } else { 4 }; let long = sw * 4; let gone = dw * 4; let given: Vec<u8> = Vec.filled(if px == 1 || multiply { long * 4 } else { 0 }, 0u8); let wide: Vec<u8> = Vec.filled(gone * 4, 0u8)
+    if !down_first {
+        let cap = if y_too { (cy.most + batch - 1 + batch) / batch * batch } else { batch }; let step = (out + 63) / 64 * 64 + 64; let ring: Vec<u8> = Vec.filled(if y_too { cap * step + 64 } else { 0 }, 0u8)
+        let first = if y_too { cy.start[0] } else { 0 }; let next = first
+        for y in 0..dh {
+            let end = if y_too { cy.start[y] + cy.count[y] } else { y + 1 }
+            while next < end {
+                let to = (next - first) % cap * step; let left = std.num.min<u64>(batch, sh - next)
+                if px == 1 {
+                    grays_in(src[next * row..], row, left, mut given, long); across_rows([given[0..long], given[long..long * 2], given[long * 2..long * 3], given[long * 3..]], mut cx, mix, mut work, mut wide, gone)
+                    if y_too { grays_out(wide, gone, dw, mut ring[to..], step, batch) } else { grays_out(wide, gone, dw, mut dst[next * out..], out, left) }
+                } else {
+                    let must = [false; 4]
+                    for k in 0..4u64 { let p = src[std.num.min<u64>(next + k, sh - 1) * row..][..row]; must[k] = multiply && !opaque(p); if must[k] { premultiply(p, mut given[k * long..(k + 1) * long]) } }
+                    // Straight to where they belong when nothing follows.
+                    if y_too { across_from(src, next, row, sh - 1, given, must, mut cx, mix, mut work, mut ring[to..to + step * 4], step) } else if left == 4 { across_from(src, next, row, sh - 1, given, must, mut cx, mix, mut work, mut dst[next * out..(next + 4) * out], out) }
+                    else { across_from(src, next, row, sh - 1, given, must, mut cx, mix, mut work, mut wide, gone); copy(mut dst[next * out..next * out + left * out], wide[0..left * out]) }
+                }
+                next += batch
+            }
+            let d = y * out
+            if y_too {
+                let n = cy.count[y]; let p = (n + 1) / 2 * 2; pair_weights(cy, y, mut w); for k in 0..p { at[k] = (cy.start[y] - first + std.num.min<u64>(k, n - 1)) % cap * step }
+                busy = down_row(ring, at[0..p], w, cy, y, mut dst[d..d + out], out, busy, mut ends, comb)
+            }
+            settled(mut dst[d..d + out], divide)
+        }
+        return 1
+    }
+    // Down first, or down only. Rows come straight from the picture unless alpha has to go in.
+    let cap = if multiply { cy.most } else { 0 }; let step = row + 64; let ring: Vec<u8> = Vec.filled(cap * step + 64, 0u8); let next = cy.start[0]; let mid: Vec<u8> = Vec.filled(if x_too { row * batch } else { 0 }, 0u8)
+    for y in 0..dh {
+        let n = cy.count[y]; let p = (n + 1) / 2 * 2; let end = cy.start[y] + n; pair_weights(cy, y, mut w); let d = y * out; let part = y % batch * row
+        while multiply && next < end { let to = next % cap * step; ready(src[next * row..][..row], true, mut ring[to..to + step]); next += 1 }
+        for k in 0..p { let r = cy.start[y] + std.num.min<u64>(k, n - 1); at[k] = if multiply { r % cap * step } else { r * row } }
+        busy = if x_too { down_row(if multiply { ring.view_of() } else { src }, at[0..p], w, cy, y, mut mid[part..part + row], row, busy, mut ends, comb) } else { down_row(if multiply { ring.view_of() } else { src }, at[0..p], w, cy, y, mut dst[d..d + row], row, busy, mut ends, comb) }
+        if !x_too { settled(mut dst[d..d + out], divide); continue }
+        if y % batch == batch - 1 || y == dh - 1 {
+            let left = y % batch + 1; let top = (y + 1 - left) * out
+            if px == 1 { grays_in(mid, row, left, mut given, long); across_rows([given[0..long], given[long..long * 2], given[long * 2..long * 3], given[long * 3..]], mut cx, mix, mut work, mut wide, gone); grays_out(wide, gone, dw, mut dst[top..], out, left) }
+            else {
+                let none = [false; 4]
+                if left == 4 { across_from(mid, 0, row, 3, mid, none, mut cx, mix, mut work, mut dst[top..top + 4 * out], out) } else { across_from(mid, 0, row, left - 1, mid, none, mut cx, mix, mut work, mut wide, gone); copy(mut dst[top..top + left * out], wide[0..left * out]) }
+                for r in 0..left { let e = top + r * out; settled(mut dst[e..e + out], divide) }
+            }
+        }
+    }
+    1
+}
+/// Up to sixteen gray rows as four rows of four-byte pixels, `long` bytes each.
+fn grays_in(s: [u8], step: u64, rows: u64, mut d: [u8], long: u64) {
+    let last = rows - 1; let n = std.num.min<u64>(step, long / 4)
+    for h in 0..4u64 { let r = [0u64; 4]; for k in 0..4u64 { r[k] = std.num.min<u64>(h * 4 + k, last) * step }; four_in(s[r[0]..][..n], s[r[1]..][..n], s[r[2]..][..n], s[r[3]..][..n], mut d[h * long..h * long + n * 4]) }
+}
+/// And back, as many rows as wanted.
+fn grays_out(s: [u8], gone: u64, dw: u64, mut d: [u8], step: u64, rows: u64) { for r in 0..rows { one_out(s[r / 4 * gone..][..gone], r % 4, mut d[r * step..r * step + dw]) } }
+/// Byte `r` of every four.
+@inline(never)
+fn one_out(s: [u8], r: u64, mut d: [u8]) { let n = d.len(); let q = s[r..]; for i in 0..n { d[i] = q[i * 4] } }
