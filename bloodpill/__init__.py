@@ -16,5 +16,5 @@ from ._pillow import NeedsPillow, UnidentifiedImageError, replace_pillow
 # False gives Pillow's exact result.
 quick_blur = False
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __all__ = ["NeedsPillow", "UnidentifiedImageError", "replace_pillow"]

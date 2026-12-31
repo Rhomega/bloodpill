@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: The version to publish, as a check (for example 0.1.0). Start this from the tag of the same version.
+        description: The version to publish, as a check (for example 0.1.1). Start this from the tag of the same version.
         required: true
 permissions:
   contents: read
@@ -13,7 +13,7 @@ jobs:
   right-version:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: |
           grep -qx "__version__ = \"$VERSION\"" bloodpill/__init__.py || { echo "bloodpill/__init__.py has another version than $VERSION"; exit 1; }
           test "$GITHUB_REF" = "refs/tags/v$VERSION" || { echo "Start this from the tag v$VERSION, not from $GITHUB_REF"; exit 1; }
@@ -29,10 +29,10 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: package-*
           path: dist
           merge-multiple: true
       - run: ls -l dist; test "$(ls dist/*.whl | wc -l)" = 2
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

@@ -14,7 +14,7 @@
 enum { SAVE_L, SAVE_LA, SAVE_I16, SAVE_P, SAVE_P4, SAVE_P2, SAVE_BITS };
 
 /* One call into Blood: where decoded rows go, or the results it hands back. */
-struct call { uint8_t *px; int w, h, depth, color, mutable_result, count; void *out[2]; };
+struct call { uint8_t *px; int w, h, depth, color, mutable_result, count; void *out[2], *thread; };
 
 /* ---- opening: PNG rows to Pillow's pixels ---- */
 

@@ -113,16 +113,21 @@ priv fn gif_refill_slow(data: [u8], dlen: u64, width: u32, mut pos: u64, mut acc
 /// its already-emitted bytes in `dst` (`pos + len <= written`), avoiding stack reversals.
 @overflow(wrap)
 priv fn gif_lzw_decode_into(data: [u8], min_code_size: u32, expected: u64, mut out: Vec<u8>) fails { Error } {
+    if expected == 0u64 || expected > 0xffff_ffffu64 || (expected + 4095u64) / 4096u64 > data.len() { fail Error.Malformed }
+    if out.len() < expected { std.Vec.resize_u8(mut out, expected, 0u8) }
+    gif_lzw_decode_slice(data, min_code_size, expected, mut out.view_of_mut())?
+}
+
+/// The same into `dst[0..expected]`, which has to have that room. What `dst` holds behind it stays as it is.
+@overflow(wrap)
+priv fn gif_lzw_decode_slice(data: [u8], min_code_size: u32, expected: u64, mut dst: [u8]) fails { Error } {
     if min_code_size == 0 { fail Error.Malformed }
     if min_code_size > 8 { fail Error.Unsupported }
     let dlen: u64 = data.len()
     if expected == 0u64 || expected > 0xffff_ffffu64 || (expected + 4095u64) / 4096u64 > dlen {
         fail Error.Malformed
     }
-    if out.len() < expected {
-        std.Vec.resize_u8(mut out, expected, 0u8)
-    }
-    let dst = out.view_of_mut()
+    if dst.len() < expected { fail Error.Malformed }
     let clear: u32 = 1u32 << min_code_size
     let end: u32 = clear + 1u32
     let next: u32 = end + 1u32

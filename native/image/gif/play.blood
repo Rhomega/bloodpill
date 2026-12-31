@@ -1,0 +1,287 @@
+/// Written for bloodpill: plays a GIF onto a canvas that the caller keeps, so that going on to the next frame
+/// takes the work of one frame. Nothing is allocated here. What has to last from one call to the next is in
+/// `state` and `kept`; `scratch` and `joined` hold one frame's pixels and bytes while it is read. The results are
+/// Pillow's.
+namespace image
+
+pub const GIF_NO_DELAY: u32 = 0xffff_ffff
+/// How many numbers a player's state has. All zeros is a player before its first frame.
+pub const GIF_STATE: u64 = 13
+priv const GS_AT: u64 = 0
+pub const GIF_STATE_FRAMES: u64 = 1
+priv const GS_MODE: u64 = 2
+/// What to do before the next frame: 0 nothing, 1 fill `rect` with a color, 2 put back what `kept` holds.
+priv const GS_THEN: u64 = 3
+priv const GS_RECT: u64 = 4
+priv const GS_COLOR: u64 = 8
+priv const GS_ALPHA: u64 = 9
+/// When a buffer is too small: how large it has to be.
+pub const GIF_STATE_SCRATCH: u64 = 10
+pub const GIF_STATE_JOINED: u64 = 11
+pub const GIF_STATE_KEPT: u64 = 12
+
+@derive(Eq, Copy)
+pub enum GifStep { Frame, End, Small }
+
+/// A GIF without its pixels: the frames' delays in ms (GIF_NO_DELAY where a frame says none), and for each comment the number of
+/// the frame it comes with and where its bytes start.
+pub struct GifMap {
+    clear: bool,
+    loop_count: Option<u32>,
+    delays: Vec<u32>,
+    comments: Vec<u64>,
+}
+
+/// Counts the frames and skips their pixels, or stops at the first one. It takes anything: where the file breaks off, the map ends,
+/// and a damaged frame counts and is refused when it is played.
+pub fn gif_map(data: [u8], whole: bool) -> GifMap fails { Error } {
+    require(data, 0, 13)?
+    let n = data.len()
+    let out = GifMap { clear: false, loop_count: .None, delays: [], comments: [] }
+    let at: u64 = 13 + (if data[10] & 0x80 != 0 { 3u64 << ((data[10] & 7) + 1).to_u64() } else { 0 })
+    let delay = GIF_NO_DELAY
+    while at < n {
+        let b = data[at]
+        at += 1
+        if b == 0x3b { break }
+        if b == 0x21 {
+            if n - at < 2 { break }
+            let kind = data[at]
+            at += 1
+            if kind == 0xf9 && n - at >= 5 {
+                delay = le16(data, at + 2) * 10
+                if out.delays.len() == 0 && data[at + 1] & 1 != 0 { out.clear = true }
+            } else if kind == 0xff && out.delays.len() == 0 && n - at >= 16 && std.bytes.eq(data[at..at + 12], b"\x0bNETSCAPE2.0") {
+                if data[at + 12] >= 3 && data[at + 13] == 1 { out.loop_count = .Some(le16(data, at + 14)) }
+            } else if kind == 0xfe && data[at] != 0 {
+                out.comments.push(out.delays.len())
+                out.comments.push(at)
+            }
+        } else if b == 0x2c {
+            if n - at < 10 { break }
+            out.delays.push(delay)
+            if !whole { break }
+            delay = GIF_NO_DELAY
+            let packed = data[at + 8]
+            at += 10 + (if packed & 0x80 != 0 { 3u64 << ((packed & 7) + 1).to_u64() } else { 0 })
+        } else { continue }
+        while at < n {
+            let len = data[at].to_u64()
+            at += len + 1
+            if len == 0 { break }
+        }
+    }
+    out
+}
+
+priv fn gif_play_fill(mut dst: [u8], stride: u64, rect: GifRect, rgba: u32) {
+    let v8 = std.simd.u32x8.splat(rgba)
+    let w = rect.w.to_u64()
+    for y in rect.y..rect.y + rect.h {
+        let row = (y.to_u64() * stride + rect.x.to_u64()) * 4
+        let x: u64 = 0
+        while x + 8 <= w { std.simd.u32x8.store(v8, mut dst, row + x * 4); x += 8 }
+        while x < w { std.bytes.store_u32_le_slice(mut dst, row + x * 4, rgba); x += 1 }
+    }
+}
+
+/// Moves `rect` between the canvas and `kept`.
+priv fn gif_play_keep(mut canvas: [u8], stride: u64, rect: GifRect, mut kept: [u8], back: bool) {
+    let row = rect.w.to_u64() * 4
+    for y in 0..rect.h.to_u64() {
+        let at = ((rect.y.to_u64() + y) * stride + rect.x.to_u64()) * 4
+        if back { let _ = std.slice.copy_bytes(mut canvas[at..at + row], kept[y * row..y * row + row]) }
+        else { let _ = std.slice.copy_bytes(mut kept[y * row..y * row + row], canvas[at..at + row]) }
+    }
+}
+
+/// Draws the next frame of `data` onto `canvas`, RGBA pixels of the GIF's own size. With `solid` every alpha it writes is 255.
+/// `Small` leaves everything as it was, and says in `state` how large the buffers have to be. An error leaves the canvas
+/// as it was, too.
+pub fn gif_play(data: [u8], caps: Caps, mut canvas: [u8], mut state: [u64], mut scratch: [u8], mut joined: [u8], mut kept: [u8], solid: bool) -> GifStep fails { Error } {
+    if state.len() != GIF_STATE { fail Error.Malformed }
+    require(data, 0, 13)?
+    let w = le16(data, 6)
+    let h = le16(data, 8)
+    if w == 0 || h == 0 || canvas.len() != pixel_bytes(w, h, caps.max_pixels)? { fail Error.Malformed }
+    let stride = w.to_u64()
+    let table: u64 = if data[10] & 0x80 != 0 { 1u64 << ((data[10] & 7) + 1).to_u64() } else { 0 }
+    require(data, 13, table * 3)?
+    let first = state[GIF_STATE_FRAMES] == 0
+    let at = if first { 13 + table * 3 } else { state[GS_AT] }
+    let blocks: u64 = 0
+    let disposal = GifDisposal.Unspecified
+    let transparent: i32 = -1
+    while true {
+        require(data, at, 1)?
+        blocks += 1
+        if blocks > caps.max_chunks { fail Error.Malformed }
+        let introducer = data[at]
+        if introducer == 0x3b { return .End }
+        if introducer == 0x2c { at += 1; break }
+        if introducer != 0x21 { fail Error.Malformed }
+        require(data, at, 2)?
+        let label = data[at + 1]
+        at += 2
+        if label == 0xf9 {
+            require(data, at, 6)?
+            if data[at] != 4 || data[at + 5] != 0 { fail Error.Malformed }
+            // Numbers 4 to 7 mean nothing in the format. Pillow takes them for 3.
+            if data[at + 1] & 0x1c != 0 { disposal = if data[at + 1] & 0x10 != 0 { GifDisposal.Previous } else { gif_disposal(data[at + 1]) } }
+            if data[at + 1] & 1 != 0 { transparent = data[at + 4].to_i32() }
+            at += 6
+            continue
+        }
+        gif_skip_subblocks(data, mut at, caps, mut blocks)?
+    }
+    require(data, at, 9)?
+    let left = le16(data, at)
+    let top = le16(data, at + 2)
+    let frame_w = le16(data, at + 4)
+    let frame_h = le16(data, at + 6)
+    let packed = data[at + 8]
+    at += 9
+    if frame_w == 0 || frame_h == 0 { fail Error.Malformed }
+    if first && (left + frame_w > w || top + frame_h > h) { fail Error.Malformed }
+    let count = frame_w.to_u64() * frame_h.to_u64()
+    if count > caps.max_pixels || count > MAX_RASTER_PIXELS { fail Error.PixelLimit { w: frame_w, h: frame_h } }
+    let local: u64 = if packed & 0x80 != 0 { 1u64 << ((packed & 7) + 1).to_u64() } else { 0 }
+    require(data, at, local * 3)?
+    let palette = if local > 0 { data[at..at + local * 3] } else { data[13..13 + table * 3] }
+    at += local * 3
+    let entries = (palette.len() / 3).to_u32()
+    if entries == 0 { fail Error.Malformed }
+    require(data, at, 1)?
+    let min_code_size = data[at].to_u32()
+    at += 1
+    let begin = at
+    let bytes: u64 = 0
+    let pieces: u64 = 0
+    while true {
+        require(data, at, 1)?
+        let len = data[at].to_u64()
+        at += 1
+        if len == 0 { break }
+        require(data, at, len)?
+        at += len
+        bytes += len
+        pieces += 1
+        if bytes > count * 2 + 65_536 { fail Error.Malformed }
+    }
+    if at >= data.len() || (data[at] != 0x3b && data[at] != 0x21 && data[at] != 0x2c) { fail Error.Malformed }
+    // No code stands for more than 4,096 pixels: a frame that claims more than its bytes can hold gets no memory.
+    if (count + 4095) / 4096 > bytes { fail Error.Malformed }
+
+    let x0 = std.num.min<u32>(left, w)
+    let y0 = std.num.min<u32>(top, h)
+    let rect = GifRect { x: x0, y: y0, w: std.num.min<u32>(frame_w, w - x0), h: std.num.min<u32>(frame_h, h - y0) }
+    let mode = if disposal != .Unspecified { disposal } else if state[GS_MODE] == 1 { GifDisposal.Keep }
+        else if state[GS_MODE] == 2 { GifDisposal.Background } else if state[GS_MODE] == 3 { GifDisposal.Previous } else { GifDisposal.Unspecified }
+    let join = if pieces > 1 { bytes } else { 0 }
+    let hold = if mode == .Previous && !first { rect.w.to_u64() * rect.h.to_u64() * 4 } else { 0 }
+    // `kept` may still hold what goes back before this frame, so the caller moves its bytes along when it makes it larger.
+    if scratch.len() < count || joined.len() < join || kept.len() < hold {
+        state[GIF_STATE_SCRATCH] = count
+        state[GIF_STATE_JOINED] = join
+        state[GIF_STATE_KEPT] = hold
+        return .Small
+    }
+    if pieces == 1 {
+        gif_lzw_decode_slice(data[begin + 1..begin + 1 + bytes], min_code_size, count, mut scratch)?
+    } else {
+        let from = begin
+        let to: u64 = 0
+        while true {
+            let len = data[from].to_u64()
+            if len == 0 { break }
+            let _ = std.slice.copy_bytes(mut joined[to..to + len], data[from + 1..from + 1 + len])
+            from += len + 1
+            to += len
+        }
+        gif_lzw_decode_slice(joined[..bytes], min_code_size, count, mut scratch)?
+    }
+
+    // The frame is whole: from here on nothing fails.
+    let full = if solid { 0xff00_0000u32 } else { 0u32 }
+    if state[GS_THEN] != 0 {
+        let was = gif_rect_of(state, w, h)
+        if state[GS_THEN] == 1 { gif_play_fill(mut canvas, stride, was, state[GS_COLOR].to_u32()) }
+        else if was.w.to_u64() * was.h.to_u64() * 4 <= kept.len() { gif_play_keep(mut canvas, stride, was, mut kept, true) }
+    }
+    state[GS_THEN] = 0
+    state[GS_MODE] = match mode { .Unspecified => 0, .Keep => 1, .Background => 2, .Previous => 3 }
+    if first { state[GS_ALPHA] = if transparent >= 0 { 1 } else { 0 } }
+
+    // Pixel numbers past the end of the palette are black, as in Pillow, and a see-through one there is still see-through.
+    let colors = gif_build_colors(palette, entries, transparent)
+    for i in entries..256u32 { colors[i] = 0xff00_0000 }
+    let see = if transparent >= 0 { transparent.to_u32() } else { 0 }
+    if transparent >= 0 && see >= entries { colors[see] = 0 }
+    if solid { for i in 0u32..256u32 { colors[i] |= full } }
+    let opaque = if state[GS_ALPHA] != 0 { full } else { 0xff00_0000 }
+    let whole = rect.w == w && rect.h == h
+    // Where a first image leaves the canvas bare, its see-through color shows, or else its first one.
+    if first && !whole { gif_play_fill(mut canvas, stride, GifRect { x: 0, y: 0, w, h }, colors[see] | opaque) }
+    let then: u64 = 0
+    // Pillow's choice of what a cleared rectangle shows: the see-through color, or the background's number in the frame's own palette.
+    let number = if transparent >= 0 { see } else if table > 0 { data[11].to_u32() } else { 0 }
+    let color = colors[if number < entries || first { number } else { 0 }]
+    if transparent >= 0 { color = (color & 0x00ff_ffff) | opaque }
+    if mode == .Previous {
+        if !first { then = 2; gif_play_keep(mut canvas, stride, rect, mut kept, false) }
+        else if transparent >= 0 { then = 1 }
+    } else if mode == .Background { then = 1 }
+    state[GS_THEN] = then
+    state[GS_COLOR] = color.to_u64()
+    state[GS_RECT] = rect.x.to_u64()
+    state[GS_RECT + 1] = rect.y.to_u64()
+    state[GS_RECT + 2] = rect.w.to_u64()
+    state[GS_RECT + 3] = rect.h.to_u64()
+    state[GS_AT] = at
+    state[GIF_STATE_FRAMES] = state[GIF_STATE_FRAMES] + 1
+    if rect.w == 0 || rect.h == 0 { return .Frame }
+
+    let interlaced = packed & 0x40 != 0
+    let every = first || transparent < 0
+    if every && !interlaced && whole && frame_w == w {
+        gif_blit_opaque_span(scratch, 0u64, mut canvas, 0u64, stride * h.to_u64(), colors)
+        return .Frame
+    }
+    for source_y in 0..frame_h {
+        let y = top + (if interlaced { gif_interlaced_row(source_y, frame_h) } else { source_y })
+        if y >= h { continue }
+        let row = y.to_u64() * stride + left.to_u64()
+        let source = source_y.to_u64() * frame_w.to_u64()
+        if every { gif_blit_opaque_span(scratch, source, mut canvas, row, rect.w.to_u64(), colors) }
+        else { gif_play_row(scratch[source..source + rect.w.to_u64()], mut canvas[row * 4..(row + rect.w.to_u64()) * 4], colors, see) }
+    }
+    .Frame
+}
+
+/// The rectangle in `state`, cut to the canvas.
+priv fn gif_rect_of(state: [u64], w: u32, h: u32) -> GifRect {
+    let x = std.num.min<u64>(state[GS_RECT], w.to_u64()).to_u32()
+    let y = std.num.min<u64>(state[GS_RECT + 1], h.to_u64()).to_u32()
+    GifRect { x, y, w: std.num.min<u64>(state[GS_RECT + 2], (w - x).to_u64()).to_u32(), h: std.num.min<u64>(state[GS_RECT + 3], (h - y).to_u64()).to_u32() }
+}
+
+/// One row of a frame in which some pixels leave the canvas as it is.
+priv fn gif_play_row(from: [u8], mut to: [u8], colors: [u32; 256], see: u32) {
+    let n = from.len()
+    let x: u64 = 0
+    let skip = std.simd.u8x32.splat(see.to_u8())
+    while x < n {
+        // Most of a screen recording's frame is see-through: 32 such pixels at a time.
+        if n - x >= 32 {
+            let bare = std.simd.boolx32.bitmask(std.simd.u8x32.load(from, x) == skip)
+            if bare == 0xffff_ffffu32 { x += 32; continue }
+            if bare == 0 { gif_blit_opaque_span(from, x, mut to, x, 32u64, colors); x += 32; continue }
+        }
+        let end = std.num.min<u64>(n, x + 32)
+        while x < end {
+            let i = from[x].to_u32()
+            if i != see { std.bytes.store_u32_le_slice(mut to, x * 4, colors[i]) }
+            x += 1
+        }
+    }
+}

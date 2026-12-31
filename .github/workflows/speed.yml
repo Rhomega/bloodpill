@@ -30,8 +30,8 @@ jobs:
       BLOOD: blood-0.0.24-linux-x86_64
       BLOOD_SHA256: e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94
     steps: &steps
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
       - name: Processor

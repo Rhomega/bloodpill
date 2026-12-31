@@ -12,6 +12,9 @@ extern service Host {
 const OK: i32 = 1
 const REFUSED: i32 = -1
 
+/// As many pixels as this library can hold and save. The default stops at 32 million, below today's phone photos.
+fn wide_caps() -> image.Caps { image.Caps { max_pixels: image.MAX_RASTER_PIXELS } }
+
 fn copy_of(px: [u8]) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(px.len())
     b.push_bytes(px)
@@ -35,28 +38,39 @@ pub fn bp_png_decode(ctx: u64, data: [u8], first_len: u64, w: u32, h: u32, depth
 /// eighths of its size, which takes less work than decoding all of it.
 @export("bp_open")
 pub fn bp_open(ctx: u64, data: [u8], eighths: u32) -> i32 needs { Host } {
-    let img = if eighths == 8 { image.decode(data, image.Caps.default()) catch { _ => return REFUSED } }
-        else { image.jpeg_decode_with(data, image.Caps.default(), image.JpegOptions { scale: eighths }) catch { _ => return REFUSED } }
+    let img = if eighths == 8 { image.decode(data, wide_caps()) catch { _ => return REFUSED } }
+        else { image.jpeg_decode_with(data, wide_caps(), image.JpegOptions { scale: eighths }) catch { _ => return REFUSED } }
     let head: Vec<u8> = []
     put32(mut head, img.w); put32(mut head, img.h)
     if Host.bytes(ctx, head.view_of()) != OK { return -2 }
     Host.bytes(ctx, img.pixels.view_of())
 }
 
-/// Every GIF frame up to and including `last`: per frame four bytes of delay in ms; then the canvas after `last` as RGBA.
-/// Returns the number of frames seen plus one.
-@export("bp_gif")
-pub fn bp_gif(ctx: u64, data: [u8], last: u32) -> i32 needs { Host } {
-    let r = image.gif_open(data, image.Caps.default()) catch { _ => return REFUSED }
-    let head: Vec<u8> = []
-    let n: u32 = 0
-    while n <= last {
-        let f = image.gif_next(data, mut r) catch { _ => return REFUSED }
-        match f { .Some(g) => { put32(mut head, g.delay_ms); n += 1 }, .None => break }
+/// A GIF without its pixels, up to its first frame or to the end, in 32-bit words: how many frames, whether the first has a see-through
+/// color, how often it repeats plus one (0: not said), each frame's delay in ms (all ones: none), and for each comment its frame and place.
+@export("bp_gif_map")
+pub fn bp_gif_map(ctx: u64, data: [u8], whole: bool) -> i32 needs { Host } {
+    let m = image.gif_map(data, whole) catch { _ => return REFUSED }
+    let out = Vec.with_capacity_u8((3 + m.delays.len() + m.comments.len()) * 4)
+    put32(mut out, m.delays.len().to_u32()); put32(mut out, if m.clear { 1 } else { 0 })
+    put32(mut out, if m.loop_count is .Some(n) { n + 1 } else { 0 })
+    for d in m.delays { put32(mut out, d) }
+    for c in m.comments { put32(mut out, c.to_u32()) }
+    Host.bytes(ctx, out.view_of())
+}
+
+/// Draws the GIF's frames that come next onto `canvas` until it has seen `upto` of them. Answers 1 when it has, 2 when `state` asks for
+/// larger buffers, 3 when the GIF ends before.
+@export("bp_gif_play")
+pub fn bp_gif_play(data: [u8], mut canvas: [u8], mut state: [u64], mut scratch: [u8], mut joined: [u8], mut kept: [u8], upto: u64, solid: bool) -> i32 {
+    if state.len() != image.GIF_STATE { return REFUSED }
+    // Each step only goes forward through the file, so a file may have as many blocks as it has room for.
+    let caps = image.Caps { max_chunks: data.len() }
+    while state[image.GIF_STATE_FRAMES] < upto {
+        let r = image.gif_play(data, caps, mut canvas, mut state, mut scratch, mut joined, mut kept, solid) catch { _ => return REFUSED }
+        match r { .Frame => {}, .End => return 3, .Small => return 2 }
     }
-    if n == 0 { return REFUSED }
-    if Host.bytes(ctx, head.view_of()) != OK || Host.bytes(ctx, r.frame().pixels.view_of()) != OK { return -2 }
-    n.to_i32() + 1
+    OK
 }
 
 /// Rows of 1, 2 or 4 bytes per pixel, or packed bits, to a zlib stream of PNG rows. `kind`: 0 RGB in four bytes, 1 RGBA, 2 smaller pixels.

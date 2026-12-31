@@ -18,6 +18,7 @@ priv struct RasterScratch {
     flags: Vec<u8> = []
     edges: Vec<LineEdge> = []
     cov: Vec<f32> = []
+    parts: u32 = 0u32
 }
 
 // ── Outline-to-Edge Flattening (Quadratic Beziers + Implied Midpoints) ───────

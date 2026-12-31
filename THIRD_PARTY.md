@@ -1,6 +1,6 @@
 # Code from other projects
 
-`native/image` is Blood's image package from release v0.0.24 (https://github.com/anomalyco/blood), with four pieces added (`native.blood`, `png/small.blood`, gray JPEG saving and `vp8/encode.blood`, which writes lossy WebP) and one function changed. The Blood runtime and standard library are compiled in.
+`native/image` is Blood's image package from release v0.0.24 (https://github.com/anomalyco/blood), with these changes. Files added: `native.blood`, `gif/play.blood`, which plays animated GIFs, `png/small.blood`, `jpeg/small.blood`, which decodes at a reduced size, and `vp8/encode.blood`, which writes lossy WebP. Files changed: `gif.blood` (its decoder split in two), `gif/encode.blood`, `jpeg/encode.blood` (gray saving), `jpeg/entropy/baseline.blood`, `jpeg/entropy/scans.blood`, `jpeg/idct.blood`, `jpeg/parse.blood`, `jpeg/render/ycc_rows.blood`, `png/encode.blood` and `package.blood`. The package's tests are left out. The Blood runtime and standard library are compiled in.
 
 MIT License
 

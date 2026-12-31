@@ -1,8 +1,8 @@
 """Palettes and animated GIFs against Pillow's. usage: gifs.py seed [folder of PNGs]"""
-import sys,random,io,warnings
+import sys,random,io,struct,warnings
 sys.path.insert(0, __import__('os').path.dirname(__import__('os').path.dirname(__import__('os').path.abspath(__file__)))); warnings.simplefilter('ignore')
 import PIL.Image as PI, PIL.ImageSequence as PSq, glob
-from bloodpill import Image as BI, ImageSequence as BSq
+from bloodpill import Image as BI, ImageSequence as BSq, _native
 seed=int(sys.argv[1]) if len(sys.argv)>1 else 1
 r=random.Random(seed); bad=n=wrong=0
 def cmpq(m,sz,d,k,tag):
@@ -73,6 +73,31 @@ for i in range(600):
         bad+=1; print("gif",m,(w,h),k,{q:v for q,v in o.items() if q!="comment"},[d for d,_ in A[2]],[d for d,_ in B[2]],"wrong:",ma,mb,mc)
     else: better+=(ma or 0)<(mb or 0)
     sa+=len(f.getvalue()); sb+=len(g.getvalue())
+def raw():
+    """A GIF put together by hand, with what Pillow's own writer never makes: every disposal, interlacing, local palettes of any size, pixels and
+    see-through numbers past the end of a palette, comments, frames without a delay."""
+    w,h,g=r.randrange(1,90),r.randrange(1,70),r.choice([0,1,2,4,8,8])
+    o=b"GIF89a"+struct.pack("<HHBBB",w,h,128|g-1 if g else 0,r.randrange(256),0)+r.randbytes(3<<g if g else 0)
+    if r.random()<.4: o+=b"!\xff\x0bNETSCAPE2.0\3\1"+struct.pack("<H",r.randrange(4))+b"\0"
+    for i in range(r.randrange(1,9)):
+        for _ in range(r.choice([0,0,0,1,2])): c=r.randbytes(r.randrange(1,600)); o+=b"!\xfe"+b"".join(bytes([len(c[k:k+255])])+c[k:k+255] for k in range(0,len(c),255))+b"\0"
+        l=r.choice([0,0,0,1,3,8]) or (0 if g else 2); n=l or g; bits=max(2,n) if r.random()<.8 else 8
+        if r.random()<.85: o+=b"!\xf9\4"+bytes([r.randrange(8)<<2|r.randrange(2)])+struct.pack("<H",r.choice([0,4,10]))+bytes([r.choice([0,1,r.randrange(1<<n),r.randrange(256)])])+b"\0"
+        if r.random()<.3: x,y,fw,fh=0,0,w,h
+        else: x,y=r.randrange(w),r.randrange(h); fw,fh=r.randrange(1,w-x+1),r.randrange(1,h-y+1)
+        some=[r.randrange(1<<bits) for _ in range(r.choice([1,2,5,40]))]; px=bytearray()
+        while len(px)<fw*fh: px+=bytes([r.choice(some)])*r.choice([1,1,2,9,70])
+        o+=b","+struct.pack("<HHHHB",x,y,fw,fh,(128|l-1 if l else 0)|r.choice([0,0,64]))+(r.randbytes(3<<l) if l else b"")+_native.gif_data(bytes(px[:fw*fh]),bits)
+    return o+b";"
+def state(im): return im.tell(),{k:v for k,v in im.info.items() if k not in ("extension","transparency")},im.convert("RGBA").tobytes()
+seen=worse=0
+for i in range(1200):  # forwards, backwards and skipping, and with frames that the program has drawn on
+    d=raw(); p,q=PI.open(io.BytesIO(d)),BI.open(io.BytesIO(d)); ok=state(p)==state(q) and p.n_frames==q.n_frames and p.is_animated==q.is_animated
+    for k in list(range(p.n_frames))+[r.randrange(p.n_frames) for _ in range(5)]:
+        p.seek(k); q.seek(k); seen+=1; ok=ok and state(p)==state(q)
+        if k and r.random()<.2: [v.paste((9,99,199),(2,3,20,11)) for v in (p,q)]
+    if not ok: worse+=1; print("reading",i,p.size,p.n_frames)
+print("frames read",seen,"GIFs that differ",worse); bad+=worse
 print("BloodPill's closer to the frames than Pillow's file in",better,"bytes",sa,sb)
 print("gif",n,"bad",bad,len(f.getvalue()),len(g.getvalue()))
 sys.exit(bad>0 or wrong>0)

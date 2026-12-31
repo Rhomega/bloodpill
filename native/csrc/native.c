@@ -28,10 +28,10 @@
 int32_t bp_host_bytes(uint64_t ctx, const uint8_t *p, size_t n) {
     struct call *c = (struct call *)(uintptr_t)ctx;
     if (c->count > 1) return -1;
-    PyGILState_STATE g = PyGILState_Ensure();
+    PyEval_RestoreThread(c->thread); /* LEAVE's. While Python shuts down this ends or parks the thread, where PyGILState_Ensure would crash. */
     PyObject *o = c->mutable_result ? PyByteArray_FromStringAndSize((const char *)p, (Py_ssize_t)n) : PyBytes_FromStringAndSize((const char *)p, (Py_ssize_t)n);
     if (o) c->out[c->count++] = o;
-    PyGILState_Release(g);
+    c->thread = PyEval_SaveThread();
     return o ? 1 : -1;
 }
 #define CTX ((uint64_t)(uintptr_t)&c)
@@ -39,6 +39,9 @@ int32_t bp_host_bytes(uint64_t ctx, const uint8_t *p, size_t n) {
 #define F(name) static PyObject *name(PyObject *self, PyObject *a)
 #define FREE Py_BEGIN_ALLOW_THREADS
 #define BACK Py_END_ALLOW_THREADS
+/* The same around calls that hand results to bp_host_bytes, which borrows the thread's state to make them. */
+#define LEAVE { c.thread = PyEval_SaveThread();
+#define ENTER PyEval_RestoreThread(c.thread); }
 
 static PyObject *stopped(void) { PyErr_SetString(PyExc_RuntimeError, "image library stopped on an internal check"); return NULL; }
 /* Hands over up to two results, or None when refused. */
@@ -92,7 +95,7 @@ F(png_decode) { /* data, first_len, w, h, depth, color, interlace -> (pixels, en
     if (w > 0 && h > 0 && b.len > 0 && depth > 0 && depth <= 16) {
         o = fresh((size_t)w * h * pixel_size(depth, color), &c.px);
         if (!o) { PyBuffer_Release(&b); return NULL; }
-        FREE rc = bp_png_decode(CTX, b.buf, (size_t)b.len, first, (uint32_t)w, (uint32_t)h, (uint32_t)depth, (uint8_t)color, (uint8_t)interlace); BACK
+        LEAVE rc = bp_png_decode(CTX, b.buf, (size_t)b.len, first, (uint32_t)w, (uint32_t)h, (uint32_t)depth, (uint8_t)color, (uint8_t)interlace); ENTER
     }
     PyBuffer_Release(&b);
     if (rc > 0) return Py_BuildValue("(NL)", o, rc - 1);
@@ -103,14 +106,31 @@ F(png_decode) { /* data, first_len, w, h, depth, color, interlace -> (pixels, en
 F(decode) { /* data, eighths of a JPEG's size (8) -> (size, RGBA pixels) */
     Py_buffer b; unsigned eighths = 8; ARGS("y*|I", &b, &eighths);
     struct call c = {0}; c.mutable_result = 1; long long rc;
-    FREE rc = bp_open(CTX, b.buf, (size_t)b.len, eighths); BACK
+    LEAVE rc = bp_open(CTX, b.buf, (size_t)b.len, eighths); ENTER
     PyBuffer_Release(&b); return results(&c, rc);
 }
-F(gif) { /* data, last -> (delays, RGBA pixels) */
-    Py_buffer b; unsigned last; ARGS("y*I", &b, &last);
-    struct call c = {0}; c.mutable_result = 1; long long rc;
-    FREE rc = bp_gif(CTX, b.buf, (size_t)b.len, last); BACK
+F(gif_map) { /* data, whether to go past the first frame -> 32-bit words, see bp_gif_map */
+    Py_buffer b; int whole; ARGS("y*p", &b, &whole);
+    struct call c = {0}; long long rc;
+    LEAVE rc = bp_gif_map(CTX, b.buf, (size_t)b.len, whole != 0); ENTER
     PyBuffer_Release(&b); return results(&c, rc);
+}
+F(gif_play) { /* data, canvas, state, scratch, joined, kept, how many frames, whether alpha is always 255 -> 1 done, 2 larger buffers, 3 no more frames, or None */
+    Py_buffer b, p, s, x, y, z; unsigned long long upto; int solid;
+    ARGS("y*w*w*w*w*w*Kp", &b, &p, &s, &x, &y, &z, &upto, &solid);
+    long long rc = -1;
+    if (s.len % 8 == 0 && (uintptr_t)s.buf % 8 == 0) {
+        FREE rc = bp_gif_play(b.buf, (size_t)b.len, p.buf, (size_t)p.len, s.buf, (size_t)s.len / 8, x.buf, (size_t)x.len, y.buf, (size_t)y.len, z.buf, (size_t)z.len, upto, solid != 0); BACK
+    }
+    PyBuffer_Release(&b); PyBuffer_Release(&p); PyBuffer_Release(&s); PyBuffer_Release(&x); PyBuffer_Release(&y); PyBuffer_Release(&z);
+    if (rc == 0) return stopped();
+    if (rc < 0) Py_RETURN_NONE;
+    return PyLong_FromLongLong(rc);
+}
+F(room) { /* n -> a buffer of n bytes. They hold anything until they are written: only for buffers that no one reads before. */
+    Py_ssize_t n; ARGS("n", &n); uint8_t *p;
+    if (n < 0) { PyErr_SetString(PyExc_ValueError, "negative size"); return NULL; }
+    return fresh((size_t)n, &p);
 }
 F(png_zlib) { /* pixels, w, h, kind (0 RGB, 1 RGBA, 2 small), save -> zlib stream */
     Py_buffer b; int w, h, kind, save; ARGS("y*iiii", &b, &w, &h, &kind, &save);
@@ -118,13 +138,13 @@ F(png_zlib) { /* pixels, w, h, kind (0 RGB, 1 RGBA, 2 small), save -> zlib strea
     if (w > 0 && h > 0 && w <= INT_MAX / 4 && save >= 0 && save <= SAVE_BITS) {
         size_t from = (size_t)w * h * (kind < 2 || save == SAVE_LA ? 4 : save == SAVE_I16 ? 2 : 1);
         if ((size_t)b.len == from) {
-            FREE
+            LEAVE
             if (kind < 2) rc = bp_png_zlib(CTX, b.buf, from, (uint32_t)w, (uint32_t)h, kind, 0, 0, false);
             else {
                 uint32_t row = save_row_bytes(save, w); uint8_t *t = malloc((size_t)row * h);
                 if (t) { pack_rows(b.buf, t, w, h, save); rc = bp_png_zlib(CTX, t, (size_t)row * h, (uint32_t)w, (uint32_t)h, 2, row, save == SAVE_LA || save == SAVE_I16 ? 2 : 1, save < SAVE_P); free(t); }
             }
-            BACK
+            ENTER
         }
     }
     PyBuffer_Release(&b); return results(&c, rc);
@@ -132,19 +152,19 @@ F(png_zlib) { /* pixels, w, h, kind (0 RGB, 1 RGBA, 2 small), save -> zlib strea
 F(save) { /* RGBA pixels, w, h, kind, quality -> file */
     Py_buffer b; int w, h, kind, q; ARGS("y*iiii", &b, &w, &h, &kind, &q);
     struct call c = {0}; long long rc = -1;
-    if (w > 0 && h > 0) { FREE rc = bp_save(CTX, b.buf, (size_t)b.len, (uint32_t)w, (uint32_t)h, kind, (uint32_t)q); BACK }
+    if (w > 0 && h > 0) { LEAVE rc = bp_save(CTX, b.buf, (size_t)b.len, (uint32_t)w, (uint32_t)h, kind, (uint32_t)q); ENTER }
     PyBuffer_Release(&b); return results(&c, rc);
 }
 F(webp) { /* RGBA pixels, w, h, quality, with alpha -> VP8 frame, or (VP8 frame, ALPH payload) */
     Py_buffer b; int w, h, alpha; float q; ARGS("y*iifp", &b, &w, &h, &q, &alpha);
     struct call c = {0}; long long rc = -1;
-    if (w > 0 && h > 0) { FREE rc = bp_webp(CTX, b.buf, (size_t)b.len, (uint32_t)w, (uint32_t)h, q, alpha != 0); BACK }
+    if (w > 0 && h > 0) { LEAVE rc = bp_webp(CTX, b.buf, (size_t)b.len, (uint32_t)w, (uint32_t)h, q, alpha != 0); ENTER }
     PyBuffer_Release(&b); return results(&c, rc);
 }
 F(glyphs) { /* font, face, pixels per em, code points as native u32, draw -> (words, pixels) */
     Py_buffer b, t; int face, draw; float px; ARGS("y*ify*p", &b, &face, &px, &t, &draw);
     struct call c = {0}; long long rc = -1;
-    if (t.len % 4 == 0) { FREE rc = bp_glyphs(CTX, b.buf, (size_t)b.len, (uint32_t)face, px, t.buf, (size_t)t.len / 4, draw != 0); BACK }
+    if (t.len % 4 == 0) { LEAVE rc = bp_glyphs(CTX, b.buf, (size_t)b.len, (uint32_t)face, px, t.buf, (size_t)t.len / 4, draw != 0); ENTER }
     PyBuffer_Release(&b); PyBuffer_Release(&t); return results(&c, rc);
 }
 
@@ -445,7 +465,7 @@ F(palette) { /* four-byte pixels, most colors, with alpha -> (palette numbers, p
 F(gif_data) { /* palette numbers, bits -> one frame's compressed pixels */
     Py_buffer b; unsigned bits; ARGS("y*I", &b, &bits);
     struct call c = {0}; long long rc;
-    FREE rc = bp_gif_data(CTX, b.buf, (size_t)b.len, bits); BACK
+    LEAVE rc = bp_gif_data(CTX, b.buf, (size_t)b.len, bits); ENTER
     PyBuffer_Release(&b); return results(&c, rc);
 }
 /* ---- a font's letters, kept once drawn ---- */
@@ -618,7 +638,7 @@ F(cpu_ok) {
 }
 
 #define M(name) {#name, name, METH_VARARGS, NULL}
-static PyMethodDef methods[] = {M(png_decode), M(decode), M(gif), M(png_zlib), M(save), M(webp), M(glyphs), M(resize), M(wider), M(reduce), M(draw), M(shape), M(same), M(fill), M(convert), M(merge), M(extrema), M(paste), M(crop), M(pair), M(mask), M(palette), M(gif_data), M(turn), M(shelf), M(shelf_add), M(letters), M(blur), M(kernel), M(affine),
+static PyMethodDef methods[] = {M(png_decode), M(decode), M(gif_map), M(gif_play), M(room), M(png_zlib), M(save), M(webp), M(glyphs), M(resize), M(wider), M(reduce), M(draw), M(shape), M(same), M(fill), M(convert), M(merge), M(extrema), M(paste), M(crop), M(pair), M(mask), M(palette), M(gif_data), M(turn), M(shelf), M(shelf_add), M(letters), M(blur), M(kernel), M(affine),
                                 M(histogram), M(bbox), M(cpu_ok), {NULL, NULL, 0, NULL}};
 static PyModuleDef_Slot slots[] = {{0, NULL}};
 static struct PyModuleDef mod = {PyModuleDef_HEAD_INIT, "_native", NULL, 0, methods, slots, NULL, NULL, NULL};

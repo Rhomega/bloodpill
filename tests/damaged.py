@@ -11,6 +11,8 @@ for f, m, o in (("PNG", "RGB", {}), ("PNG", "RGBA", {}), ("PNG", "P", {}), ("PNG
     if m in ("RGB", "RGBA") and f != "GIF": im = Image.frombytes(m, im.size, bytes(i * 7 % 251 for i in range(61 * 47 * len(m))))
     if m == "P": im = im.convert("P")
     b = io.BytesIO(); im.save(b, f, **o); seeds.append(b.getvalue())
+b = io.BytesIO(); im = [Image.new("RGB", (61, 47), c) for c in ("teal", "red", "blue")]; im[1].paste("lime", (5, 5, 20, 30))
+im[0].save(b, "GIF", save_all=True, append_images=im[1:], disposal=[1, 3, 2]); seeds += [b.getvalue()] * 2
 font = open(os.path.join(os.path.dirname(Image.__file__), "default.ttf"), "rb").read()
 opened = refused = 0
 from collections import Counter
@@ -23,7 +25,9 @@ for i in range(n):
     if r.random() < .2: d = d[:r.randrange(len(d))]
     try:
         if s is font: ImageFont.FreeTypeFont(io.BytesIO(d), r.choice([1, 12, 200])).getmask("Hello, AV 123"); opened += 1
-        else: Image.open(io.BytesIO(d)).convert("RGB").resize((9, 9)); opened += 1
+        else:
+            im = Image.open(io.BytesIO(d)); im.convert("RGB").resize((9, 9)); opened += 1
+            for k in range(1, min(im.n_frames, 9)): im.seek(k); im.convert("L")
     except (OSError, ImportError, Image.DecompressionBombError): refused += 1
     except Exception as e: odd[f"{'font' if s is font else d[:4]} {type(e).__name__}: {str(e)[:70]}"] += 1
 print(opened, "opened,", refused, "refused cleanly,", sum(odd.values()), "other errors"); [print("  ", v, k) for k, v in odd.most_common(12)]

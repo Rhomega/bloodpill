@@ -1,8 +1,10 @@
 """File headers and metadata: what a file is, without touching its pixels, and the wrapping around pixels when saving."""
 from __future__ import annotations
 
+import bisect
 import os
 import struct
+import threading
 import zlib
 
 from . import _native as N
@@ -22,8 +24,8 @@ _OTHERS = ((b"II*\0", "TIFF"), (b"MM\0*", "TIFF"), (b"\0\0\1\0", "ICO"), (b"\0\0
 class Header:
     """What a file says about itself. `load()` gives (mode, pixels)."""
 
-    def __init__(self, format, mode, size, info, load, frames=1):
-        self.format, self.mode, self.size, self.info, self.load, self.frames = format, mode, size, info, load, frames
+    def __init__(self, format, mode, size, info, load):
+        self.format, self.mode, self.size, self.info, self.load = format, mode, size, info, load
         self.extra = {}
 
 
@@ -58,6 +60,23 @@ def read(data):
 
 # ---- PNG ----
 
+#: Pillow's own limits on text: what one compressed piece may unpack to, and all of a file's text together.
+MAX_TEXT_CHUNK = 1 << 20
+MAX_TEXT_MEMORY = 64 * MAX_TEXT_CHUNK
+
+
+class _Text(dict):
+    """A file's text, counted as it comes in."""
+
+    size = 0
+
+    def __setitem__(self, k, v):
+        self.size += len(v)
+        if self.size > MAX_TEXT_MEMORY:
+            raise Broken(f"Too much memory used in text chunks: {self.size}>MAX_TEXT_MEMORY")
+        super().__setitem__(k, v)
+
+
 def _text(cid, d, info):
     """Text chunks, as Pillow puts them in `info`."""
     if cid == b"tEXt":
@@ -78,9 +97,9 @@ def _text(cid, d, info):
         info[k.decode("latin-1", "strict")] = v.decode("utf-8", "strict")
 
 
-def _inflate(d, limit=1 << 20):
+def _inflate(d):
     z = zlib.decompressobj()
-    out = z.decompress(d, limit)
+    out = z.decompress(d, MAX_TEXT_CHUNK)
     if z.unconsumed_tail:
         raise ValueError("Decompressed data too large")
     return out
@@ -88,7 +107,7 @@ def _inflate(d, limit=1 << 20):
 
 def _png(data):
     at, info, color, depth, plte, n = 8, {}, None, None, None, len(data)
-    text, frames = {}, 1
+    text, frames = _Text(), 1
     size = None
     while True:
         if at + 8 > n:
@@ -133,7 +152,7 @@ def _png(data):
             info["dpi" if unit == 1 else "aspect"] = (px * 0.0254, py * 0.0254) if unit == 1 else (px, py)
         elif cid == b"iCCP":
             i = d.find(b"\0")
-            info["icc_profile"] = _inflate(d[i + 2:], 1 << 26)
+            info["icc_profile"] = _inflate(d[i + 2:])
         elif cid == b"eXIf":
             info["exif"] = b"Exif\0\0" + bytes(d)
         elif cid == b"acTL":
@@ -326,7 +345,7 @@ def _jpeg(data):
     def load():
         w, _ = h.size
         got = N.decode(data, 8 // h.shrink)
-        if got is None:
+        if got is None or got[0] != struct.pack("<II", *h.size):
             raise Broken("image file is truncated or broken")
         return ("L", N.convert(got[1], w, 10, b"", len(got[1]) // 4)) if comps == 1 else ("RGB", got[1])
 
@@ -385,10 +404,11 @@ def save_jpeg(im, o):
 
 def _webp(data):
     at, info, size, alpha = 12, {}, None, False
-    while at + 8 <= len(data):
+    end = min(len(data), 8 + struct.unpack_from("<I", data, 4)[0])  # what follows the RIFF container isn't part of the picture
+    while at + 8 <= end:
         cid, ln = data[at:at + 4], struct.unpack_from("<I", data, at + 4)[0]
         d = data[at + 8:at + 8 + ln]
-        if cid == b"VP8X":
+        if cid == b"VP8X" and at == 12:  # it counts only as the first chunk
             alpha = bool(d[0] & 16)
             if d[0] & 2:
                 return None  # animated: Pillow's
@@ -410,12 +430,12 @@ def _webp(data):
     if size is None:
         raise Broken("broken WebP file")
     mode = "RGBA" if alpha else "RGB"
-    return Header("WEBP", mode, size, {"loop": 1, "background": (255, 255, 255, 255), "timestamp": 0, "duration": 0, **info}, lambda: (mode, _any(data, alpha)))
+    return Header("WEBP", mode, size, {"loop": 1, "background": (255, 255, 255, 255), "timestamp": 0, "duration": 0, **info}, lambda: (mode, _any(data, alpha, size)))
 
 
-def _any(data, alpha):
+def _any(data, alpha, size):
     got = N.decode(data)
-    if got is None:
+    if got is None or got[0] != struct.pack("<II", *size):
         raise Broken("image file is truncated or broken")
     return got[1] if alpha else _solid(got[1])
 
@@ -461,55 +481,107 @@ def save_webp(im, o):
 
 
 def _gif(data):
+    if len(data) < 13:
+        raise Broken("broken file header")
     w, h, flags, bg = struct.unpack_from("<HHBB", data, 6)
-    info, at, frames, loop, delays, comment = {"version": data[:6]}, 13 + (3 << (flags & 7) + 1 if flags & 128 else 0), 0, None, [], b""
+    reel = Reel(data, w, h)
+    if not reel.delays or not w or not h:
+        raise Broken("image file is truncated or broken")
+    info = {"version": data[:6]}
     if flags & 128:
         info["background"] = bg
-    delay, clear = 0, False
-    while at < len(data):  # count frames, skipping their pixels
-        b = data[at]
-        at += 1
-        if b == 0x3B:
-            break
-        if b == 0x21:
-            kind, first = data[at], at + 1
-            if kind == 0xF9:
-                delay = struct.unpack_from("<H", data, at + 3)[0] * 10
-                clear = clear or (not frames and bool(data[at + 2] & 1))
-            elif kind == 0xFF and data[first + 1:first + 12] == b"NETSCAPE2.0" and data[first + 13] == 1:
-                loop = struct.unpack_from("<H", data, first + 14)[0]
-            elif kind == 0xFE:
-                comment += bytes(data[first + 1:first + 1 + data[first]])
-            at += 1
-        elif b == 0x2C:
-            f = data[at + 8]
-            at += 9 + (3 << (f & 7) + 1 if f & 128 else 0) + 1
-            frames += 1
-            delays.append(delay)
-        else:
-            continue
-        while at < len(data) and data[at]:
-            at += data[at] + 1
-        at += 1
-    if not frames or not w or not h:
-        raise Broken("image file is truncated or broken")
-    if loop is not None:
-        info["loop"] = loop
-    if comment:
-        info["comment"] = comment
-    if delays[0]:
-        info["duration"] = delays[0]
+    if reel.loop:
+        info["loop"] = reel.loop - 1
+    reel.tell(0, info)
 
-    def frame(i):
-        got = N.gif(data, i)
-        if got is None:
-            raise Broken("image file is truncated or broken")
-        return "RGBA", got[1]
+    def load():
+        one = Reel(data, w, h)
+        return one.mode, one.start()
 
-    hd = Header("GIF", "RGBA" if clear else "RGB", (w, h), info, None, frames)
-    hd.extra = {"frame": frame, "delays": delays}
-    hd.load = lambda: (hd.mode, frame(0)[1] if clear else _solid(frame(0)[1]))
+    hd = Header("GIF", reel.mode, (w, h), info, load)
+    hd.extra = {"reel": reel}
     return hd
+
+
+class Reel:
+    """Plays a GIF. It remembers where it is, so that the next frame takes only that frame's work."""
+
+    def __init__(self, data, w, h):
+        self.data, self.size, self._whole, self._said = data, (w, h), False, (None, b"")
+        self._map(False)
+        self.lock = threading.Lock()  # two threads that play one image take turns
+        self.state = bytearray(13 * 8)  # GIF_STATE in play.blood, which also says what the numbers mean
+        self.scratch, self.joined, self.kept = bytearray(), bytearray(), bytearray()
+
+    def _map(self, whole):
+        got = memoryview(N.gif_map(self.data, whole)).cast("I")
+        n, self.mode, self.loop = got[0], "RGBA" if got[1] else "RGB", got[2]
+        self.delays, self.comments, self.places = got[3:3 + n], got[3 + n::2].tolist(), got[4 + n::2].tolist()
+
+    @property
+    def frames(self):
+        """How many there are. Counting them goes through the whole file, so it waits until someone asks."""
+        if not self._whole:
+            self._map(True)
+            self._whole = True
+        return len(self.delays)
+
+    @property
+    def frame(self):
+        """The number of the frame that was drawn last."""
+        return memoryview(self.state).cast("Q")[1] - 1
+
+    def tell(self, frame, info):
+        """What the file says about a frame. A comment holds until another one comes."""
+        if self.delays[frame] == 0xFFFFFFFF:
+            info.pop("duration", None)
+        else:
+            info["duration"] = self.delays[frame]
+        end = bisect.bisect_right(self.comments, frame)
+        said = self.comments[end - 1] if end else None
+        if said != self._said[0]:
+            texts = []
+            for at in self.places[bisect.bisect_left(self.comments, said):end] if end else ():
+                parts = []
+                while at < len(self.data) and self.data[at]:
+                    parts.append(self.data[at + 1:at + 1 + self.data[at]])
+                    at += self.data[at] + 1
+                texts.append(b"".join(parts))
+            self._said = said, b"\n".join(texts)
+        if self._said[1]:
+            info["comment"] = self._said[1]
+        else:
+            info.pop("comment", None)
+
+    def start(self, px=None):
+        """The first frame, in `px` if it has the right size."""
+        n = self.size[0] * self.size[1] * 4
+        if n > 4 * 32_000_000:  # as in bp_gif_play
+            raise Broken("image file is truncated or broken")
+        self.state[:] = bytes(len(self.state))
+        px = px if px is not None and len(px) == n else N.room(n)
+        self.go(0, px, self.mode == "RGB")
+        return px
+
+    def go(self, frame, px, solid):
+        """Draws the frames up to `frame` onto the one in `px`. When one of them is broken, `px` holds the last whole one."""
+        while True:
+            got = N.gif_play(self.data, px, self.state, self.scratch, self.joined, self.kept, frame + 1, solid)
+            if got == 1:
+                if self.data[memoryview(self.state).cast("Q")[0]] == 0x3B:  # that was the last one
+                    self.scratch, self.joined, self.kept = bytearray(), bytearray(), bytearray()
+                return
+            if got != 2:
+                raise Broken("image file is truncated or broken")
+            need = memoryview(self.state).cast("Q")[10:]
+            if need[0] > len(self.scratch):
+                self.scratch = N.room(need[0])
+            if need[1] > len(self.joined):
+                self.joined = N.room(need[1])
+            if need[2] > len(self.kept):
+                kept = N.room(need[2])
+                kept[:len(self.kept)] = self.kept
+                self.kept = kept
 
 
 class _Frame:
@@ -677,7 +749,7 @@ def _bmp(data):
     xr, yr = struct.unpack_from("<ii", data, 38)
     alpha = bits == 32 and comp == 3 and hs >= 56 and struct.unpack_from("<I", data, 66)[0] == 0xFF000000
     mode = "RGBA" if alpha else "RGB"
-    return Header("BMP", mode, (w, abs(h)), {"dpi": (xr / 39.3701, yr / 39.3701), "compression": comp}, lambda: (mode, _any(data, alpha)))
+    return Header("BMP", mode, (w, abs(h)), {"dpi": (xr / 39.3701, yr / 39.3701), "compression": comp}, lambda: (mode, _any(data, alpha, (w, abs(h)))))
 
 
 def save_bmp(im, o):

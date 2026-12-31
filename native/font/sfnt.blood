@@ -36,6 +36,8 @@ const CMAP_KIND_FMT4: u8 = 4u8
 const CMAP_KIND_FMT12: u8 = 12u8
 
 const MAX_COMPOSITE_DEPTH: u32 = 16u32
+/// Pieces that one glyph may be put together from, counted through all levels. Without it a few that each hold the next several times never end.
+const MAX_COMPOSITE_PARTS: u32 = 1024u32
 const MAX_GPOS_CLASS_CELLS: u64 = 262_144
 const MAX_GLYPH_POINTS: u64 = 32_768
 
@@ -1677,6 +1679,7 @@ priv fn font_has_glyf_outline(f: Font, gid: u16) -> bool {
 priv fn decode_glyph_into_scratch(f: Font, gid: u16, mut scratch: RasterScratch) {
     scratch.points.clear()
     scratch.contour_ends.clear()
+    scratch.parts = 0u32
     if f.glyf_length == 0 || !has_bytes(f.sfnt_bytes, f.glyf_offset, f.glyf_length) {
         return
     }
@@ -1685,7 +1688,8 @@ priv fn decode_glyph_into_scratch(f: Font, gid: u16, mut scratch: RasterScratch)
 }
 
 priv fn decode_glyph_rec(f: Font, glyf: [u8], gid: u16, depth: u32, mut scratch: RasterScratch) {
-    if depth >= MAX_COMPOSITE_DEPTH { return }
+    if depth >= MAX_COMPOSITE_DEPTH || scratch.parts >= MAX_COMPOSITE_PARTS { return }
+    scratch.parts += 1u32
     let idx = gid.to_u64()
     if idx + 1 >= f.loca_offsets.len() { return }
     let start = f.loca_offsets[idx].to_u64()

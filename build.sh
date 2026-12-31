@@ -38,5 +38,5 @@ if [ $ARCH = x86_64 ]; then
 fi
 INC=${INC:-$(${PYTHON:-python3} -c 'import sysconfig; print("-I" + sysconfig.get_paths()["include"])')}
 $CC -O2 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -ffp-contract=off -shared -fPIC "-I$B" -I. $INC csrc/native.c "$B/libbpil.a" $WIDE \
-    -o "$SO" -lm -lpthread -Wl,--exclude-libs,ALL -Wl,--gc-sections -s
+    -o "$SO" -lm -lpthread -Wl,--exclude-libs,ALL -Wl,--gc-sections -Wl,-z,relro,-z,now -s
 ls -l "$SO"

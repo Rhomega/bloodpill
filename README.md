@@ -12,7 +12,7 @@ https://github.com/user-attachments/assets/41609e1a-77a4-4604-813b-614946f3c824
 
 Agents look at a lot of screenshots: open, shrink, save, repeat. BloodPill does that work with Pillow's command names and Pillow's exact pixels, in a fraction of the time.
 
-- **Faster than Pillow in 190 of 204 timings, and ties in the other 14.** A tie is within 10%. [Measured](BENCHMARKS.md) on an Intel Xeon, for the work that BloodPill does itself.
+- **Faster than Pillow in 190 of 204 timings, and ties in the other 14.** A tie is within 10%. [Measured](BENCHMARKS.md) on an Intel Xeon, for the work that BloodPill does itself. Some calls outside those timings are slower than in Pillow, such as reading single pixels in a loop. [BENCHMARKS.md](BENCHMARKS.md#slower-than-pillow) lists them.
 - **Nothing to rewrite.** Two commands, and `from PIL import Image` uses BloodPill.
 - **2.2 MB**, about a tenth of Pillow's size.
 - **Tested on agents.** 4,799 of 4,800 tests from browser-use, cua, OSWorld, smolagents, BrowserGym and OpenAI's computer-use sample pass with BloodPill alone and no Pillow installed.
@@ -24,7 +24,7 @@ pip install bloodpill
 python -m bloodpill on
 ```
 
-The second command makes `from PIL import ...` use BloodPill everywhere in this Python environment. `python -m bloodpill off` undoes it.
+The second command makes `from PIL import ...` use BloodPill everywhere in this Python environment. `python -m bloodpill off` undoes it. Run it before you uninstall BloodPill, because `pip uninstall` leaves the switch behind.
 
 You need:
 
@@ -116,7 +116,7 @@ What does differ:
 - **`putalpha` on a palette image** gives RGBA. Pillow gives its own PA mode.
 - **Stamping a picture onto itself** with `ImageDraw.bitmap`, or filling a black-and-white picture through itself, gives another result.
 - **`progressive` and `optimize`** are accepted for JPEG and ignored.
-- **Very large images**, over about 67 million pixels, can't be saved as JPEG or WebP, nor as PNG in color.
+- **Very large images**, over about 67 million pixels, can't be opened, nor saved as JPEG, WebP or color PNG. GIFs open up to 32 million pixels.
 - **Wide lines** very rarely differ by a single pixel at an edge: twice in about 160,000 random ones.
 - **Joined scripts** such as Arabic, and ligatures, aren't shaped.
 

@@ -1143,13 +1143,21 @@ class ImageFile(Image):
         self._head, self.filename, self._frame = head, filename, 0
         if head:
             self._mode, self._size, self.info, self.format = head.mode, head.size, head.info, head.format
-            self.n_frames, self.is_animated = head.frames, head.frames > 1
+            self._reel = head.extra.get("reel")
             self._pal_bytes = head.extra.get("palette")
             for k in ("quantization", "layer", "layers"):
                 if k in head.extra:
                     setattr(self, k, head.extra[k])
 
-    fp = None
+    fp = _reel = None
+
+    @property
+    def n_frames(self):
+        return self._reel.frames if self._reel else 1
+
+    @property
+    def is_animated(self):
+        return self.n_frames > 1
 
     @property
     def text(self):
@@ -1168,7 +1176,11 @@ class ImageFile(Image):
         if h is not None:
             self._head = None
             try:
-                self._mode, self._pixels = h.load()
+                if self._reel:
+                    with self._reel.lock:
+                        self._mode, self._pixels = h.mode, self._reel.start()
+                else:
+                    self._mode, self._pixels = h.load()
             except F.Broken as e:
                 self._head = h
                 raise OSError(str(e)) from None
@@ -1178,8 +1190,6 @@ class ImageFile(Image):
             if self._mode == "P":
                 self._palette = self._pal_bytes or b""
             self._text = h.extra.get("text", {})
-            if h.frames > 1:
-                self._gif = h
         return _Pixels(self)
 
     def draft(self, mode, size):
@@ -1212,15 +1222,20 @@ class ImageFile(Image):
         if not 0 <= frame < self.n_frames:
             raise EOFError("attempt to seek outside sequence")
         self.load()
-        h = self._gif
-        mode, px = h.extra["frame"](frame)
-        if self._mode == "RGB":
-            px = N.convert(px, self.width, 3, b"", len(px))
-        self._pixels, self._frame = px, frame
-        d = h.extra["delays"][frame]
-        self.info.pop("duration", None)
-        if d:
-            self.info["duration"] = d
+        reel = self._reel
+        with reel.lock:
+            # As in Pillow, a frame is drawn onto the one before it, with anything the program has changed there.
+            try:
+                if frame <= reel.frame or self._size != reel.size or self._mode not in ("RGB", "RGBA"):
+                    self._pixels = reel.start(self._pixels)
+                    self._mode, self._size = reel.mode, reel.size
+                    self._palette = self._alphas = None
+                reel.go(frame, self._pixels, self._mode == "RGB")
+            except F.Broken as e:
+                raise OSError(str(e)) from None
+            finally:
+                self._frame = reel.frame
+                reel.tell(self._frame, self.info)
 
     def tell(self):
         return self._frame
@@ -1402,13 +1417,14 @@ def open(fp, mode="r", formats=None):
     if head is None:
         if _pillow.find():
             P = _pillow.module("Image")
+            # The limit a program has set here, and the errors and warnings it looks for, hold for Pillow's readers too.
+            P.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+            P.DecompressionBombWarning, P.DecompressionBombError = DecompressionBombWarning, DecompressionBombError
             try:
                 im = P.open(io.BytesIO(data), formats=formats)
                 _ = im.size
             except P.UnidentifiedImageError:
                 raise UnidentifiedImageError(f"cannot identify image file {name or fp!r}") from None
-            except P.DecompressionBombError as e:
-                raise DecompressionBombError(str(e)) from None
             if getattr(im, "n_frames", 1) > 1:
                 return im
             return _pillow.from_pillow(im)
@@ -1546,6 +1562,7 @@ class Exif(MutableMapping):
 
     def _directory(self, at):
         d, e, out = self._raw, self.endian, {}
+        left = 2 * len(d)  # values that all point at the same bytes could otherwise add up to far more than the file
         try:
             n = struct.unpack_from(e + "H", d, at)[0]
             for i in range(n):
@@ -1556,9 +1573,11 @@ class Exif(MutableMapping):
                 p = at + 10 + i * 12
                 if unit * count > 4:
                     p = struct.unpack_from(e + "I", d, p)[0]
-                raw = d[p:p + unit * count]
-                if len(raw) != unit * count:
+                size = unit * count
+                if p + size > len(d) or size > left:  # before the bytes are copied, since copying them is the cost
                     continue
+                left -= size
+                raw = d[p:p + size]
                 if kind == 2:
                     v = (raw[:-1] if raw.endswith(b"\0") else raw).decode("latin-1", "replace")
                 elif kind == 7 or kind == 1 and count > 1:
