@@ -3,7 +3,11 @@
 A Python imaging library for agents, written in [Blood](https://blood-lang.org). Experimental.
 
 <!-- trailer -->
-![The BloodPill trailer](assets/trailer.jpg)
+
+
+https://github.com/user-attachments/assets/41609e1a-77a4-4604-813b-614946f3c824
+
+
 <!-- /trailer -->
 
 Agents look at a lot of screenshots: open, shrink, save, repeat. BloodPill does that work with Pillow's command names and Pillow's exact pixels, in a fraction of the time.
