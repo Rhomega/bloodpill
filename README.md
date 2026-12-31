@@ -73,7 +73,7 @@ NeedsPillow: ImageFilter.MedianFilter isn't covered by bloodpill. To add it, run
 
 ## Speed
 
-![Open, shrink and save a screenshot: 34 ms with BloodPill, 134 with Pillow](assets/bloodpill.jpg)
+![Open, shrink and save a screenshot as PNG: 33.8 ms with BloodPill, 134.2 ms with Pillow 13, so 4.0x faster. Step by step: open 4.3x, save PNG 4.3x, shrink 6.3x, draw boxes 4.6x faster.](assets/bloodpill.jpg)
 
 Milliseconds per picture on real screenshots, on one core of an Intel Xeon at 2.80 GHz. The first three rows use one set of 12 and the others a second set of 14, so compare across a row, not down the table.
 
