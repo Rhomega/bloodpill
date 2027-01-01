@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import array
+import io
 import math
 import os
 import struct
@@ -35,6 +36,28 @@ def _px(v):
 _seen: dict = {}  # font bytes and size, to the letters already drawn
 
 
+_files: dict = {}  # the last fonts read, by path, each with the signs by which a changed file shows
+_found: dict = {}  # where fonts asked for by name alone were found
+
+
+def _read(path):
+    """The bytes of a font file. Programs load the same few fonts again and again, in many sizes."""
+    path = os.fspath(path)
+    try:
+        s = os.stat(path)
+        mark = s.st_mtime_ns, s.st_ctime_ns, s.st_size, s.st_ino, s.st_dev
+        got = _files.get(path)
+        if got is None or got[0] != mark:
+            with open(path, "rb") as f:
+                got = mark, f.read()
+            if len(_files) > 15:
+                _files.clear()
+            _files[path] = got
+    except (OSError, ValueError) as e:
+        raise OSError("cannot open resource") from e
+    return got[1]
+
+
 class FreeTypeFont(BaseImageFont):
     def __init__(self, font, size=10, index=0, encoding="", layout_engine=None):
         if size <= 0:
@@ -43,11 +66,7 @@ class FreeTypeFont(BaseImageFont):
         # RAQM places letters by 1/64 pixels, BASIC by whole ones. Pillow's default is RAQM.
         self.layout_engine = Layout.RAQM if layout_engine is None else layout_engine
         if isinstance(font, (str, bytes, os.PathLike)):
-            try:
-                with open(font, "rb") as f:
-                    data = f.read()
-            except OSError as e:
-                raise OSError("cannot open resource") from e
+            data = _read(font)
         else:
             data = font.read()
         self.font_bytes, self._other = data, None
@@ -254,24 +273,35 @@ def truetype(font, size=10, index=0, encoding="", layout_engine=None):
         if not isinstance(font, (str, bytes, os.PathLike)):
             raise
         name = os.path.basename(os.fsdecode(font))
-        stem, ext = os.path.splitext(name)
-        spare = None
-        for d in _places():
-            for root, _, files in os.walk(d):
-                for f in files:
-                    if ext and f == name or not ext and f == name + ".ttf":
-                        return FreeTypeFont(os.path.join(root, f), size, index, encoding, layout_engine)
-                    if not ext and spare is None and os.path.splitext(f)[0] == stem:
-                        spare = os.path.join(root, f)
-        if spare:
-            return FreeTypeFont(spare, size, index, encoding, layout_engine)
-        raise
+        if name in _found:
+            try:
+                return FreeTypeFont(_found[name], size, index, encoding, layout_engine)
+            except OSError:
+                del _found[name]
+        where = _find(name)
+        if where is None:
+            raise
+        out = FreeTypeFont(where, size, index, encoding, layout_engine)
+        _found[name] = where
+        return out
+
+
+def _find(name):
+    stem, ext = os.path.splitext(name)
+    spare = None
+    for d in _places():
+        for root, _, files in os.walk(d):
+            for f in files:
+                if ext and f == name or not ext and f == name + ".ttf":
+                    return os.path.join(root, f)
+                if not ext and spare is None and os.path.splitext(f)[0] == stem:
+                    spare = os.path.join(root, f)
+    return spare
 
 
 def load_default(size=None):
     """Aileron Regular with a small set of letters, the same font as Pillow's."""
-    with open(os.path.join(os.path.dirname(__file__), "default.ttf"), "rb") as f:
-        return FreeTypeFont(f, 10 if size is None else size, layout_engine=Layout.BASIC)
+    return FreeTypeFont(io.BytesIO(_read(os.path.join(os.path.dirname(__file__), "default.ttf"))), 10 if size is None else size, layout_engine=Layout.BASIC)
 
 
 def load(filename):

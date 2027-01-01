@@ -65,13 +65,16 @@ pub fn render_ycc_422_row(y_plane: [u8], luma: u64, cb_plane: [u8], u: u64, cr_p
     }
 }
 
-priv fn render_ycc_into(components: [Component], plans: [SamplePlan], meta: Metadata, mode: OutMode, mut out: Vec<u8>) {
-    jpeg_write_out_u8(mode, meta.w.to_u64() * meta.h.to_u64() * 4u64, mut out, { mut dst: [u8] => render_ycc_dst(components, plans, meta, mut dst) })
+priv fn render_ycc_into(components: [Component], plans: [SamplePlan], meta: Metadata, mode: OutMode, mut out: Vec<u8>, mut onto: [u8]) fails { image.Error } {
+    let size = meta.w.to_u64() * meta.h.to_u64() * 4u64
+    if jpeg_onto(mode, onto, size)? { render_ycc_dst(components, plans, meta, mut onto); return }
+    jpeg_write_out_u8(mode, size, mut out, { mut dst: [u8] => render_ycc_dst(components, plans, meta, mut dst) })
 }
 
-pub fn render_ycc(components: [Component], plans: [SamplePlan], meta: Metadata) -> image.Image {
+pub fn render_ycc(components: [Component], plans: [SamplePlan], meta: Metadata) -> image.Image fails { image.Error } {
     let pixels: Vec<u8> = []
-    render_ycc_into(components, plans, meta, .Fresh, mut pixels)
+    let none = [0u8; 1]
+    render_ycc_into(components, plans, meta, .Fresh, mut pixels, mut none[..0])?
     image.Image { w: meta.w, h: meta.h, pixels: move pixels }
 }
 
@@ -314,15 +317,18 @@ priv fn render_ycc_420_dst(components: [Component], plans: [SamplePlan], meta: M
     }
 }
 
-priv fn render_ycc_420_into(components: [Component], plans: [SamplePlan], meta: Metadata, mode: OutMode, mut out: Vec<u8>)
+priv fn render_ycc_420_into(components: [Component], plans: [SamplePlan], meta: Metadata, mode: OutMode, mut out: Vec<u8>, mut onto: [u8]) fails { image.Error }
     requires meta.h % 4 == 0 {
-    jpeg_write_out_u8(mode, meta.w.to_u64() * meta.h.to_u64() * 4u64, mut out, { mut dst: [u8] => render_ycc_420_dst(components, plans, meta, mut dst) })
+    let size = meta.w.to_u64() * meta.h.to_u64() * 4u64
+    if jpeg_onto(mode, onto, size)? { render_ycc_420_dst(components, plans, meta, mut onto); return }
+    jpeg_write_out_u8(mode, size, mut out, { mut dst: [u8] => render_ycc_420_dst(components, plans, meta, mut dst) })
 }
 
-priv fn render_generic_dst(components: [Component], plans: [SamplePlan], meta: Metadata, out_w: u32, out_h: u32, cmyk_bias: u32, mut dst: [u8]) {
+priv fn render_generic_dst(components: [Component], plans: [SamplePlan], meta: Metadata, out_w: u32, out_h: u32, cmyk_bias: u32, one_byte: bool, mut dst: [u8]) {
     let is_rgb = (meta.rgb_component_ids && !meta.has_jfif && !meta.has_adobe) || (meta.has_adobe && meta.adobe_transform == 0 && !meta.has_jfif)
     for y in 0..out_h {
         for x in 0..out_w {
+            if one_byte { dst[y.to_u64() * out_w.to_u64() + x.to_u64()] = sample_with_plan(components[0], plans[0], x, y); continue }
             let at = (y.to_u64() * out_w.to_u64() + x.to_u64()) * 4
             if components.len() == 1 {
                 let gray = sample_with_plan(components[0], plans[0], x, y)
@@ -359,21 +365,29 @@ priv fn render_generic_dst(components: [Component], plans: [SamplePlan], meta: M
     }
 }
 
+priv fn render_generic_into(components: [Component], plans: [SamplePlan], meta: Metadata, out_w: u32, out_h: u32, cmyk_bias: u32, one_byte: bool, mode: OutMode, mut out: Vec<u8>, mut onto: [u8]) fails { image.Error } {
+    let size = out_w.to_u64() * out_h.to_u64() * (if one_byte { 1u64 } else { 4u64 })
+    if jpeg_onto(mode, onto, size)? { render_generic_dst(components, plans, meta, out_w, out_h, cmyk_bias, one_byte, mut onto); return }
+    jpeg_write_out_u8(mode, size, mut out, { mut dst: [u8] => render_generic_dst(components, plans, meta, out_w, out_h, cmyk_bias, one_byte, mut dst) })
+}
+
 /// Controls whether a decode allocates a fresh `Vec.filled` buffer (using `calloc` for
 /// zero-initialized large pages without an explicit memset pass) or appends onto caller capacity.
 @derive(Copy, Eq)
-priv enum OutMode { Fresh, Append }
+priv enum OutMode { Fresh, Append, Onto }
 
 /// Renders decoded JPEG components as RGBA8 pixels appended onto `out`, returning `(w, h)`.
 /// On failure `out` is left unchanged.
 pub fn render_into(mut components: Vec<Component>, meta: Metadata, options: image.JpegOptions, mut out: Vec<u8>) -> (u32, u32) fails { image.Error } {
-    render_into_mode(mut components, meta, options, .Append, mut out)?
+    let none = [0u8; 1]
+    render_into_mode(mut components, meta, options, .Append, mut out, mut none[..0])?
 }
 
-priv fn render_into_mode(mut components: Vec<Component>, meta: Metadata, options: image.JpegOptions, mode: OutMode, mut out: Vec<u8>) -> (u32, u32) fails { image.Error } {
+priv fn render_into_mode(mut components: Vec<Component>, meta: Metadata, options: image.JpegOptions, mode: OutMode, mut out: Vec<u8>, mut onto: [u8]) -> (u32, u32) fails { image.Error } {
     let scale = options.scale
     if scale != 1 && scale != 2 && scale != 4 && scale != 8 { fail image.Error.Unsupported }
     let comp_len = components.len()
+    let one = mode == .Onto && options.one_byte && comp_len == 1
     if comp_len != 1 && comp_len != 3 && comp_len != 4 { fail image.Error.Unsupported }
     for i in 0..comp_len {
         if components[i].plane.len() != 0 { continue }
@@ -423,7 +437,7 @@ priv fn render_into_mode(mut components: Vec<Component>, meta: Metadata, options
     if comp_len == 1
         && plans[0].hr == 1 && plans[0].vr == 1
         && plans[0].down_w == small.w && plans[0].down_h == small.h {
-        render_gray_into(components[0], plans[0], small, mode, mut out)
+        render_gray_into(components[0], plans[0], small, one, mode, mut out, mut onto)?
         return (small.w, small.h)
     }
     if comp_len == 3
@@ -432,7 +446,7 @@ priv fn render_into_mode(mut components: Vec<Component>, meta: Metadata, options
         && plans[0].down_w == small.w && plans[0].down_h == small.h
         && plans[1].down_w == small.w && plans[1].down_h == small.h
         && plans[2].down_w == small.w && plans[2].down_h == small.h {
-        render_ycc_into(components, plans, small, mode, mut out)
+        render_ycc_into(components, plans, small, mode, mut out, mut onto)?
         return (small.w, small.h)
     }
     if comp_len == 3
@@ -444,23 +458,23 @@ priv fn render_into_mode(mut components: Vec<Component>, meta: Metadata, options
         && plans[1].down_w == plans[2].down_w && plans[1].down_h == plans[2].down_h {
         if plans[1].vr == 2 && plans[2].vr == 2 && plans[1].down_w > 2
             && small.w >= 18 && small.h >= 4 && small.h % 4 == 0 {
-            render_ycc_420_into(components, plans, small, mode, mut out)
+            render_ycc_420_into(components, plans, small, mode, mut out, mut onto)?
             return (small.w, small.h)
         }
-        render_ycc_into(components, plans, small, mode, mut out)
+        render_ycc_into(components, plans, small, mode, mut out, mut onto)?
         return (small.w, small.h)
     }
     let cmyk_bias: u32 = if options.conversion == .Pillow { 127 } else { 0 }
     let out_w = scaled_dimension(meta.w, scale)
     let out_h = scaled_dimension(meta.h, scale)
-    let byte_count = out_w.to_u64() * out_h.to_u64() * 4u64
     let comps_view = components.view_of()
-    jpeg_write_out_u8(mode, byte_count, mut out, { mut dst: [u8] => render_generic_dst(comps_view, plans, meta, out_w, out_h, cmyk_bias, mut dst) })
+    render_generic_into(comps_view, plans, meta, out_w, out_h, cmyk_bias, one, mode, mut out, mut onto)?
     (out_w, out_h)
 }
 
 pub fn render(mut components: Vec<Component>, meta: Metadata, options: image.JpegOptions) -> image.Image fails { image.Error } {
     let pixels: Vec<u8> = []
-    let (w, h) = render_into_mode(mut components, meta, options, .Fresh, mut pixels)?
+    let none = [0u8; 1]
+    let (w, h) = render_into_mode(mut components, meta, options, .Fresh, mut pixels, mut none[..0])?
     image.Image { w, h, pixels: move pixels }
 }

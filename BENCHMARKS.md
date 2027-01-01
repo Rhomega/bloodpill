@@ -66,40 +66,17 @@ On 12 other screenshots.
 
 ## Slower than Pillow
 
-The 204 timings leave these calls out. Milliseconds, best of three rounds taken in turns with Pillow 13, on one core of an Intel Xeon at 2.3 GHz on December 31, 2026. The picture is a 1440 x 900 screenshot unless a size is given.
+The 204 timings leave this call out. Milliseconds, best of three rounds taken in turns with Pillow 13, on one core of an Intel Xeon at 2.3 GHz on December 31, 2026.
 
 | | BloodPill | Pillow 13 |
 |---|---|---|
-| `getcolors()` on a picture with many colors | 70.0 | 0.15 |
-| `getcolors(1)`, same picture | 70.7 | 0.052 |
-| Read 1,000 pixels with `load()[x, y]` | 0.46 | 0.047 |
-| Set 1,000 pixels with `load()[x, y]` | 1.40 | 0.059 |
-| `getpixel`, 1,000 times | 0.43 | 0.31 |
-| `putpixel`, 1,000 times | 1.30 | 0.42 |
-| `list(getdata())`, in color | 109.7 | 67.2 |
-| `putdata`, 200 x 150 | 23.9 | 0.79 |
-| `frombytes` from a raw screen capture (BGRX) | 2.52 | 1.42 |
-| `fromarray`, gray | 0.145 | 0.0035 |
-| Open for the size only, PNG of 0.4 MB | 0.022 | 0.013 |
-| Open for the size only, PNG of 2.3 MB | 0.27 | 0.013 |
-| Open for the size only, BMP of 3.9 MB | 0.28 | 0.010 |
-| Open for the size only, JPEG of 10 MB | 0.86 | 0.020 |
-| Open a black and white PNG | 2.60 | 1.23 |
-| Open a gray JPEG of 12 megapixels | 43.9 | 34.0 |
-| `verify()`, PNG | 2.57 | 0.11 |
-| `verify()`, JPEG | 3.40 | 0.014 |
-| Save a gray JPEG | 7.44 | 2.14 |
-| Save a BMP | 1.28 | 0.80 |
-| Resize to half with the nearest filter | 0.51 | 0.16 |
-| Resize to double with the nearest filter | 9.95 | 1.96 |
-| Shrink a black and white picture to half | 0.81 | 0.078 |
-| `split()` | 0.67 | 0.59 |
-| `putalpha` with a mask | 1.49 | 0.91 |
-| `putalpha` with a number | 1.53 | 0.79 |
-| Paste an icon through its own transparency, 1,000 times | 5.40 | 3.80 |
-| `ImageDraw.point`, 1,000 points | 0.108 | 0.034 |
-| `ImageColor.getrgb`, 1,000 times | 1.15 | 0.032 |
-| Make a 32 x 32 picture, 1,000 times | 2.46 | 2.09 |
+| Refuse a file that isn't a picture | 0.030 | 0.023 |
+
+It is the only one of 175 other operations that is more than 10% slower.
+
+On small pictures, of 64 x 64 pixels or less, about 10 of 426 calls are 10 to 24% slower, each by less than a millionth of a second. Compressed TIFF files are unpacked by Pillow, and opening them through BloodPill takes up to 13% longer than in Pillow alone.
+
+Saving a large PNG takes more memory: about 82 MB more than Pillow for a 31-megapixel screenshot, and 128 MB for a photo of that size. Opening one takes 132 MB for the screenshot, against 119 in Pillow, and 175 for the photo, against 122.
 
 ## All timings
 
@@ -113,7 +90,7 @@ In how many cases BloodPill is faster, ties or is slower:
 
 pillow-allsimd's own benchmark has 115 cases. BloodPill handles 92 itself, passes 19 to Pillow and lacks 4 (the MKS filters). The 19 take longer than calling Pillow directly, and aren't in the table. The check set (`tests/other.py`) uses other pictures, sizes and settings. Every case is in `results/all-timings.txt`. Arcs, pie slices and chords came later and aren't in it: a large arc ties Pillow (31 microseconds for both), a pie slice is a little faster (84 against 96), and a small arc, 40 pixels across, takes longer (12 against 5).
 
-- **Size on disk:** BloodPill 2.2 MB, Pillow 20.3 MB, pillow-allsimd 27.8 MB, Pillow-SIMD 3.8 MB plus about 3.6 MB of system libraries. That is the package and the libraries it brings, without cached bytecode, licenses and install records. Those last two add 0.1 MB to BloodPill and to Pillow.
+- **Size on disk:** BloodPill 2.4 MB, Pillow 20.3 MB, pillow-allsimd 27.8 MB, Pillow-SIMD 3.8 MB plus about 3.6 MB of system libraries. That is the package and the libraries it brings, without cached bytecode, licenses and install records. Those last two add 0.1 MB to BloodPill and to Pillow.
 - **Import, on top of an empty Python, with ImageDraw and ImageFont:** 11.1 ms against Pillow's 25.6.
 
 ## Intel, AMD and ARM

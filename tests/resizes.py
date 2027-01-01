@@ -48,6 +48,12 @@ for i in range(int(sys.argv[2])):
     if R.random() < .3:
         a, b = R.uniform(0, w * .6), R.uniform(0, h * .6)
         box = (a, b, R.uniform(a + .1, w), R.uniform(b + .1, h))
+        if R.random() < .5:  # edges where whole weights of zero turn up
+            box = tuple(int(v * 8) / 8 for v in box)
+        if R.random() < .3:  # steps in round eighths, as when a picture is cut to fit
+            c, e = (min(R.randint(1, 16) / 8, v / u) for u, v in zip(t, (w, h)))
+            a, b = ((v - u * k) * R.choice([0, .5, 1]) for u, v, k in zip(t, (w, h), (c, e)))
+            box = (a, b, min(a + t[0] * c, w), min(b + t[1] * e, h))
     size = w * h * {"RGB": 3, "RGBA": 4, "L": 1, "LA": 2}[m]
     d = R.randbytes(size) if R.randrange(3) else R.randbytes(size).translate(bytes([0] * 128 + [255] * 128))
     try:

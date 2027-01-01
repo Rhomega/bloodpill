@@ -1,0 +1,47 @@
+/// Counting the colors of a picture.
+namespace bpil
+
+/// The different pixels of four bytes in `s`, in the order they first come up, each with how often it does: pairs of 32-bit words.
+/// Refuses as soon as there are more than `most`. `seed` picks where a color is kept, so that no picture can be made to crowd one place.
+@export("bp_colors")
+pub fn bp_colors(ctx: u64, s: [u8], most: u64, seed: u64) -> i32 needs { Host } {
+    let n = s.len() / 4
+    if n * 4 != s.len() || n == 0 || n > 0xffff_ffffu64 { return REFUSED }
+    let found: Vec<u32> = []; let room: u64 = 64; let places: Vec<u32> = Vec.filled(room, 0u32)
+    let i: u64 = 0
+    while i < n {
+        let c = std.bytes.load_u32_le(s, i * 4)
+        let j = i + 1
+        let v = std.simd.u32x8.splat(c)
+        while j + 8 <= n && std.simd.boolx8.bitmask(std.simd.u32x8.load(s, j * 4) == v) == 255 { j += 8 }
+        while j < n && std.bytes.load_u32_le(s, j * 4) == c { j += 1 }
+        let at = place(c, seed, room)
+        while places[at] != 0 && found[(places[at] - 1).to_u64() * 2] != c { at = (at + 1) & (room - 1) }
+        if places[at] != 0 { let k = (places[at] - 1).to_u64() * 2 + 1; found[k] = found[k] + (j - i).to_u32() }
+        else {
+            let had = found.len() / 2
+            if had >= most { return REFUSED }
+            found.push(c); found.push((j - i).to_u32())
+            places[at] = (had + 1).to_u32()
+            if (had + 1) * 2 > room {
+                room = room * 4; places = Vec.filled(room, 0u32)
+                for k in 0..had + 1 {
+                    let p = place(found[k * 2], seed, room)
+                    while places[p] != 0 { p = (p + 1) & (room - 1) }
+                    places[p] = (k + 1).to_u32()
+                }
+            }
+        }
+        i = j
+    }
+    let out = std.bytes.Bytes.with_capacity(found.len() * 4)
+    for v in found { out.push_u32_le(v) }
+    Host.bytes(ctx, out.view_of())
+}
+/// Where to start looking for a color among `room` places, a power of two.
+@inline(always) @overflow(wrap)
+fn place(c: u32, seed: u64, room: u64) -> u64 {
+    let v = (c.to_u64() ^ seed) * 0x9e37_79b9_7f4a_7c15u64
+    v = (v ^ (v >> 32)) * (seed | 1)
+    (v ^ (v >> 29)) & (room - 1)
+}

@@ -113,13 +113,12 @@ pub fn gif_play(data: [u8], caps: Caps, mut canvas: [u8], mut state: [u64], mut 
     let disposal = GifDisposal.Unspecified
     let transparent: i32 = -1
     while true {
-        require(data, at, 1)?
+        // The file may stop without saying so, and stray bytes between blocks are skipped.
+        if at >= data.len() || data[at] == 0x3b { return .End }
+        if data[at] == 0x2c { at += 1; break }
+        if data[at] != 0x21 { at += 1; continue }
         blocks += 1
         if blocks > caps.max_chunks { fail Error.Malformed }
-        let introducer = data[at]
-        if introducer == 0x3b { return .End }
-        if introducer == 0x2c { at += 1; break }
-        if introducer != 0x21 { fail Error.Malformed }
         require(data, at, 2)?
         let label = data[at + 1]
         at += 2
@@ -157,18 +156,17 @@ pub fn gif_play(data: [u8], caps: Caps, mut canvas: [u8], mut state: [u64], mut 
     let begin = at
     let bytes: u64 = 0
     let pieces: u64 = 0
-    while true {
-        require(data, at, 1)?
+    while at < data.len() {
         let len = data[at].to_u64()
         at += 1
         if len == 0 { break }
-        require(data, at, len)?
+        // Where the file breaks off, the pixels may be whole all the same.
+        if len > data.len() - at { at = data.len(); break }
         at += len
         bytes += len
         pieces += 1
         if bytes > count * 2 + 65_536 { fail Error.Malformed }
     }
-    if at >= data.len() || (data[at] != 0x3b && data[at] != 0x21 && data[at] != 0x2c) { fail Error.Malformed }
     // No code stands for more than 4,096 pixels: a frame that claims more than its bytes can hold gets no memory.
     if (count + 4095) / 4096 > bytes { fail Error.Malformed }
 
@@ -191,9 +189,8 @@ pub fn gif_play(data: [u8], caps: Caps, mut canvas: [u8], mut state: [u64], mut 
     } else {
         let from = begin
         let to: u64 = 0
-        while true {
+        while to < bytes {
             let len = data[from].to_u64()
-            if len == 0 { break }
             let _ = std.slice.copy_bytes(mut joined[to..to + len], data[from + 1..from + 1 + len])
             from += len + 1
             to += len

@@ -49,6 +49,10 @@ b = io.BytesIO(); Image.new("RGB", (30, 20)).save(b, "WEBP", lossless=True); w =
 extra = b"VP8X" + struct.pack("<I", 10) + bytes(10)
 check("a WebP with a second size behind it", lambda: load(w + extra).size, (30, 20))
 check("a WebP with a second size inside", lambda: load(w[:4] + struct.pack("<I", len(w) + 10) + w[8:] + extra).size, (30, 20))
+many = Image.frombytes("RGB", (4000, 3000), b"".join(struct.pack("<I", i)[:3] for i in range(12_000_000)))
+check("12 million colors, asked for one", lambda: many.getcolors(1), None, mb=5, seconds=1)
+check("12 million colors, asked for 1000", lambda: many.getcolors(1000), None, mb=5, seconds=1)
+del many
 
 
 def font(k):
@@ -77,7 +81,9 @@ def play(d):
 
 
 dot = b"," + struct.pack("<HHHHB", 0, 0, 1, 1, 0) + b"\2\2\x44\1\0"
+check("a TIFF that says one thing 20,000 times", lambda: load(b"II*\0" + struct.pack("<IH", 8, 20000) + struct.pack("<HHII", 273, 1, 1 << 16, 240014) * 20000 + bytes(4 + (1 << 16))), OSError)
 check("a GIF with 30,000 frames", lambda: play(gif(dot * 30000)), 30000)  # each one has to take the same time
+check("a GIF with 200,000 frames", lambda: play(gif(dot * 200000)), 200000)  # nor does a frame go through what follows it
 check("a large GIF with 30,000 small frames", lambda: play(gif(dot * 30000, 3000, 3000)), 30000)
 check("a GIF with 400,000 comments", lambda: play(gif(b"!\xfe\1a\0" * 400000 + dot)), 1)
 check("a GIF frame that claims more than it holds", lambda: load(gif(b"," + struct.pack("<HHHHB", 0, 0, 8000, 8000, 0) + dot[10:], 8000, 8000)), OSError)

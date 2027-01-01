@@ -117,6 +117,6 @@ pub fn normalize(bytes: [u8], limits: Limits) -> NormalizeResult {
     try { normalize_valid(bytes, limits)? } catch {
         Error.PixelLimit { w, h } => size_error(bytes, w, h),
         Error.Malformed => .DecodeError,
-        Error.Unsupported => .Unsupported,
+        Error.Unsupported | Error.Room => .Unsupported,
     }
 }

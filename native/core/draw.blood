@@ -87,7 +87,13 @@ fn paint(mut d: [u8], p: Pen, x0: i32, y: i32, x1: i32) {
         v.store(mut d, end - 32)
         return
     }
-    if p.bpp == 1 { let v = (p.ink & 255).to_u8(); for i in 0..n { d[at + i] = v }; return }
+    if p.bpp == 1 {
+        let v = (p.ink & 255).to_u8()
+        if n >= 16 { let all = std.simd.u8x16.splat(v); all.store(mut d, at); all.store(mut d, at + n - 16) }
+        else if n >= 8 { let all = v.to_u64() * 0x0101010101010101; std.bytes.store_u64_le_slice(mut d, at, all); std.bytes.store_u64_le_slice(mut d, at + n - 8, all) }
+        else { for i in 0..n { d[at + i] = v } }
+        return
+    }
     if !p.blend {
         // Two stores that overlap cover any short stretch.
         let two = p.ink.to_u64() | (p.ink.to_u64() << 32)

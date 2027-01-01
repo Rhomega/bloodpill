@@ -64,7 +64,7 @@ class GaussianBlur(MultibandFilter):
     def _run(self, im):
         x, y = _pair(self.radius)
         if not x and not y:
-            return im._buf[:]
+            return N.same(im._buf)
         if not (x >= 0 or x < 0) or not (y >= 0 or y < 0):
             raise ValueError("radius must be >= 0")
         return N.blur(im._buf, *im.size, len(im._buf) // (im.width * im.height), x, y, 3, True, bloodpill.quick_blur)
@@ -89,8 +89,26 @@ class BoxBlur(MultibandFilter):
     def _run(self, im):
         x, y = _pair(self.radius)
         if not x and not y:
-            return im._buf[:]
+            return N.same(im._buf)
         return N.blur(im._buf, *im.size, len(im._buf) // (im.width * im.height), x, y, 1, False)
+
+
+class UnsharpMask(MultibandFilter):
+    """Sharpens: what differs from a blurred copy by more than `threshold` moves away from it by `percent`."""
+
+    name = "UnsharpMask"
+
+    def __init__(self, radius=2, percent=150, threshold=3):
+        self.radius, self.percent, self.threshold = radius, percent, threshold
+
+    def filter(self, image):
+        return image.unsharp_mask(self.radius, self.percent, self.threshold)
+
+    def _run(self, im):
+        px = GaussianBlur(self.radius)._run(im)
+        if px is not None and not N.sharper(im._buf, px, int(self.percent), int(self.threshold)):
+            raise ValueError("bad filter setting")
+        return px
 
 
 def _named(name, size, scale, offset, *kernel):
@@ -110,6 +128,6 @@ SHARPEN = _named("SHARPEN", 3, 16, 0, -2, -2, -2, -2, 32, -2, -2, -2, -2)
 
 
 def __getattr__(name):
-    if name in ("UnsharpMask", "RankFilter", "MedianFilter", "MinFilter", "MaxFilter", "ModeFilter", "Color3DLUT"):
+    if name in ("RankFilter", "MedianFilter", "MinFilter", "MaxFilter", "ModeFilter", "Color3DLUT"):
         return getattr(_pillow.module("ImageFilter", f"ImageFilter.{name}"), name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

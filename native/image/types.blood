@@ -45,6 +45,8 @@ pub enum Error {
     Malformed,
     Unsupported,
     PixelLimit { w: u32, h: u32 },
+    /// The caller's buffer has another size than the picture (jpeg.decode_frame_onto).
+    Room,
 }
 
 @derive(Eq, Show, Copy)

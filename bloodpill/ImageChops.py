@@ -1,7 +1,7 @@
 """Combining two images pixel by pixel."""
 from __future__ import annotations
 
-from . import Image, _pillow
+from . import Image
 
 
 def difference(a, b):
@@ -17,19 +17,70 @@ def darker(a, b):
 
 
 def add(a, b, scale=1.0, offset=0):
-    return Image._both(a, b, 4) if scale == 1 and not offset else _pillow.call("ImageChops", "add", a, b, scale, offset)
+    return Image._both(a, b, 4) if scale == 1 and not offset else Image._rarer(a, b, 0, scale, offset)
 
 
 def subtract(a, b, scale=1.0, offset=0):
-    return Image._both(a, b, 5) if scale == 1 and not offset else _pillow.call("ImageChops", "subtract", a, b, scale, offset)
+    return Image._both(a, b, 5) if scale == 1 and not offset else Image._rarer(a, b, 1, scale, offset)
 
 
 def multiply(a, b):
     return Image._both(a, b, 6)
 
 
+def screen(a, b):
+    return Image._rarer(a, b, 2)
+
+
+def soft_light(a, b):
+    return Image._rarer(a, b, 3)
+
+
+def hard_light(a, b):
+    return Image._rarer(a, b, 4)
+
+
+def overlay(a, b):
+    return Image._rarer(a, b, 5)
+
+
+def add_modulo(a, b):
+    return Image._rarer(a, b, 6)
+
+
+def subtract_modulo(a, b):
+    return Image._rarer(a, b, 7)
+
+
+def logical_and(a, b):
+    return Image._rarer(a, b, 8, only="1")
+
+
+def logical_or(a, b):
+    return Image._rarer(a, b, 9, only="1")
+
+
+def logical_xor(a, b):
+    return Image._rarer(a, b, 10, only="1")
+
+
 def invert(image):
-    return image.point([255 - i for i in range(256)] * len(image.getbands()))
+    if image.mode == "I;16":
+        return image._new("I;16", image.size, bytearray(image.tobytes().translate(Image.DOWN)))
+    image.load()
+    k = Image._SIZES[image.mode]
+    return image._new(image.mode, image.size, image._conv(34 if image.mode in Image._THREE else 35, k))
+
+
+def offset(image, xoffset, yoffset=None):
+    """Moves the image sideways and down; what leaves at one edge comes in at the other."""
+    w, h = image.size
+    out = image.copy()
+    if w and h:
+        x, y = xoffset % w, (xoffset if yoffset is None else yoffset) % h
+        for at in ((x, y), (x - w, y), (x, y - h), (x - w, y - h)):
+            out.paste(image, at)
+    return out
 
 
 def duplicate(image):
@@ -47,8 +98,3 @@ def blend(a, b, alpha):
 def composite(a, b, mask):
     return Image.composite(a, b, mask)
 
-
-def __getattr__(name):
-    if name in ("screen", "soft_light", "hard_light", "overlay", "add_modulo", "subtract_modulo", "logical_and", "logical_or", "logical_xor", "offset"):
-        return lambda *a, **k: _pillow.call("ImageChops", name, *a, **k)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

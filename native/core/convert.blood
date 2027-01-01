@@ -9,12 +9,13 @@ namespace bpil
 /// 18 color times alpha, 19 the reverse, 20 four bytes to blue-green-red, 23 four bytes whose alpha becomes the plane `table`,
 /// 24 one byte to packed bits (rows start on a byte), 25 the reverse,
 /// 26 color to gray the way Pillow weighs it before dithering, 27 color to black and white by threshold,
-/// 28 four bytes to 255 where all are zero, else 0.
+/// 28 four bytes to 255 where all are zero, else 0, 31 four bytes with the first and third swapped, 32 the same made solid, 33 three to four, swapped,
+/// 34 the first three of every four turned around (255 less them), 35 every byte.
 @export("bp_convert")
 pub fn bp_convert(s: [u8], mut d: [u8], w: u64, how: i32, table: [u8]) -> i32 {
     if how == 24 || how == 25 { return bits(s, mut d, w, how == 24) }
     let (a, b): (u64, u64) = match how { 0 => (1, 4), 1 => (4, 1), 2 => (1, 4), 3 => (4, 4), 4 => (4, 3), 5 => (3, 4), 6 => (4, 2), 7 => (2, 4), 8 => (1, 1), 9 => (1, 1), 10 => (4, 1), 11 => (4, 1),
-        12 => (1, 1), 13 => (4, 4), 14 => (4, 1), 15 => (4, 1), 16 => (4, 4), 17 => (4, 4), 18 => (4, 4), 19 => (4, 4), 20 => (4, 3), 23 => (4, 4), 26 => (4, 1), 27 => (4, 1), 28 => (4, 1), 29 => (4, 4), 30 => (4, 4), _ => return -1 }
+        12 => (1, 1), 13 => (4, 4), 14 => (4, 1), 15 => (4, 1), 16 => (4, 4), 17 => (4, 4), 18 => (4, 4), 19 => (4, 4), 20 => (4, 3), 23 => (4, 4), 26 => (4, 1), 27 => (4, 1), 28 => (4, 1), 29 => (4, 4), 30 => (4, 4), 31 => (4, 4), 32 => (4, 4), 33 => (3, 4), 34 => (4, 4), 35 => (1, 1), _ => return -1 }
     let n = s.len() / a
     if s.len() != n * a || d.len() != n * b || w == 0 || n % w != 0 { return -1 }
     if table.len() != (match how { 2 | 13 => 1024u64, 12 => 256u64, 23 => n, _ => table.len() }) { return -1 }
@@ -34,6 +35,16 @@ pub fn bp_convert(s: [u8], mut d: [u8], w: u64, how: i32, table: [u8]) -> i32 {
             let f = std.simd.u8x16.from_array([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]); let i: u64 = 0
             while i + 6 <= n { (std.simd.u8x16.swizzle(std.simd.u8x16.load(s, i * 3), m) | f).store(mut d, i * 4); i += 4 }
             while i < n { d[i * 4] = s[i * 3]; d[i * 4 + 1] = s[i * 3 + 1]; d[i * 4 + 2] = s[i * 3 + 2]; d[i * 4 + 3] = 255u8; i += 1 }
+        },
+        34 => upended(s, mut d, 0x00ffffffu32),
+        35 => upended(s, mut d, 0xffffffffu32),
+        31 => swapped(s, mut d, 0u32),
+        32 => swapped(s, mut d, 0xff000000u32),
+        33 => {
+            let m = std.simd.u8x16.from_array([2, 1, 0, 16, 5, 4, 3, 16, 8, 7, 6, 16, 11, 10, 9, 16])
+            let f = std.simd.u8x16.from_array([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]); let i: u64 = 0
+            while i + 6 <= n { (std.simd.u8x16.swizzle(std.simd.u8x16.load(s, i * 3), m) | f).store(mut d, i * 4); i += 4 }
+            while i < n { d[i * 4] = s[i * 3 + 2]; d[i * 4 + 1] = s[i * 3 + 1]; d[i * 4 + 2] = s[i * 3]; d[i * 4 + 3] = 255u8; i += 1 }
         },
         6 => for i in 0..n { d[i * 2] = s[i * 4]; d[i * 2 + 1] = s[i * 4 + 3] },
         7 => for i in 0..n { let v = s[i * 2]; d[i * 4] = v; d[i * 4 + 1] = v; d[i * 4 + 2] = v; d[i * 4 + 3] = s[i * 2 + 1] },
@@ -59,9 +70,8 @@ pub fn bp_convert(s: [u8], mut d: [u8], w: u64, how: i32, table: [u8]) -> i32 {
         18 => premultiply(s, mut d),
         19 => { copy(mut d, s); unpremultiply(mut d) },
         _ => { // 23
-            let i: u64 = 0; let low = std.simd.u32x8.splat(0xffffffu32); let high = std.simd.u32x8.splat(0xff000000u32)
-            while i + 8 <= n { ((std.simd.u32x8.load(s, i * 4) & low) | (b_u(four_each(table, i)) & high)).store(mut d, i * 4); i += 8 }
-            while i < n { d[i * 4] = s[i * 4]; d[i * 4 + 1] = s[i * 4 + 1]; d[i * 4 + 2] = s[i * 4 + 2]; d[i * 4 + 3] = table[i]; i += 1 }
+            copy(mut d, s)
+            return bp_alpha(mut d, table)
         },
     }
     1
@@ -130,6 +140,19 @@ fn gray_four(s: [u8], mut d: [u8], top: u32) {
         i += 8
     }
     while i < n { let v = gray(s[i * 4], s[i * 4 + 1], s[i * 4 + 2]); d[i * 4] = v; d[i * 4 + 1] = v; d[i * 4 + 2] = v; d[i * 4 + 3] = if top != 0u32 { 255u8 } else { s[i * 4 + 3] }; i += 1 }
+}
+/// Blue-green-red to red-green-blue or back, four bytes to a pixel, with the bits of `more` set.
+fn swapped(s: [u8], mut d: [u8], more: u32) {
+    let n = s.len() / 4; let i: u64 = 0; let f = std.simd.u32x8.splat(more)
+    let m = both([2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15])
+    while i + 8 <= n { (b_u(std.simd.u8x32.swizzle(std.simd.u8x32.load(s, i * 4), m)) | f).store(mut d, i * 4); i += 8 }
+    while i < n { let q = i * 4; let a = s[q + 3]; d[q] = s[q + 2]; d[q + 1] = s[q + 1]; d[q + 2] = s[q]; d[q + 3] = if more != 0u32 { 255u8 } else { a }; i += 1 }
+}
+fn upended(s: [u8], mut d: [u8], by: u32) {
+    let n = s.len(); let i: u64 = 0; let f = std.simd.u32x8.splat(by)
+    while i + 32 <= n { (b_u(std.simd.u8x32.load(s, i)) ^ f).store(mut d, i); i += 32 }
+    while i + 4 <= n { std.bytes.store_u32_le_slice(mut d, i, std.bytes.load_u32_le(s, i) ^ by); i += 4 }
+    while i < n { d[i] = 255 - s[i]; i += 1 }
 }
 /// Four bytes to the first three, or those three backwards.
 fn three_out(s: [u8], mut d: [u8], back: bool) {
@@ -346,3 +369,36 @@ fn from_hsv(s: [u8], mut d: [u8]) {
 }
 @inline(always)
 fn near8(v: f64) -> u8 { (v.to_f32().to_f64() + 0.5).to_i32().to_u8() }
+/// Sets the fourth byte of every pixel in place: from a byte each in `a`, or from the only one there.
+@export("bp_alpha")
+pub fn bp_alpha(mut d: [u8], a: [u8]) -> i32 {
+    let n = d.len() / 4; let one = a.len() == 1
+    if d.len() != n * 4 || a.len() != n && !one { return -1 }
+    let i: u64 = 0; let low = std.simd.u32x8.splat(0xffffffu32); let high = std.simd.u32x8.splat(0xff000000u32)
+    if one {
+        let v = std.simd.u32x8.splat(a[0].to_u32() << 24)
+        while i + 8 <= n { ((std.simd.u32x8.load(d, i * 4) & low) | v).store(mut d, i * 4); i += 8 }
+        while i < n { d[i * 4 + 3] = a[0]; i += 1 }
+        return 1
+    }
+    while i + 8 <= n { ((std.simd.u32x8.load(d, i * 4) & low) | (b_u(four_each(a, i)) & high)).store(mut d, i * 4); i += 8 }
+    while i < n { d[i * 4 + 3] = a[i]; i += 1 }
+    1
+}
+/// The four bytes of every pixel apart: `a`, `b`, `c`, and `e` unless it is empty.
+@export("bp_split")
+pub fn bp_split(s: [u8], mut a: [u8], mut b: [u8], mut c: [u8], mut e: [u8]) -> i32 {
+    let n = s.len() / 4; let four = e.len() != 0
+    if s.len() != n * 4 || a.len() != n || b.len() != n || c.len() != n || four && e.len() != n { return -1 }
+    let m = both([0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15]); let i: u64 = 0
+    while i + 8 <= n {
+        let v = b_u(std.simd.u8x32.swizzle(std.simd.u8x32.load(s, i * 4), m)).to_array()
+        std.bytes.store_u32_le_slice(mut a, i, v[0]); std.bytes.store_u32_le_slice(mut a, i + 4, v[4])
+        std.bytes.store_u32_le_slice(mut b, i, v[1]); std.bytes.store_u32_le_slice(mut b, i + 4, v[5])
+        std.bytes.store_u32_le_slice(mut c, i, v[2]); std.bytes.store_u32_le_slice(mut c, i + 4, v[6])
+        if four { std.bytes.store_u32_le_slice(mut e, i, v[3]); std.bytes.store_u32_le_slice(mut e, i + 4, v[7]) }
+        i += 8
+    }
+    while i < n { a[i] = s[i * 4]; b[i] = s[i * 4 + 1]; c[i] = s[i * 4 + 2]; if four { e[i] = s[i * 4 + 3] }; i += 1 }
+    1
+}

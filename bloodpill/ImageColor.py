@@ -1,6 +1,8 @@
 """Color names and notations, to numbers."""
 from __future__ import annotations
 
+import functools
+
 colormap = {k: "#" + v for k, _, v in (p.partition("=") for p in (
     "aliceblue=f0f8ff antiquewhite=faebd7 aqua=00ffff aquamarine=7fffd4 azure=f0ffff beige=f5f5dc bisque=ffe4c4 black=000000 "
     "blanchedalmond=ffebcd blue=0000ff blueviolet=8a2be2 brown=a52a2a burlywood=deb887 cadetblue=5f9ea0 chartreuse=7fff00 chocolate=d2691e "
@@ -31,6 +33,7 @@ def _hue(h, a, b, f):
 _names = {k: tuple(bytes.fromhex(v[1:])) for k, v in colormap.items()}
 
 
+@functools.lru_cache
 def getrgb(color):
     """`color` as (red, green, blue), or with alpha when it has one. ValueError when it isn't a color."""
     if color in _names:
@@ -57,20 +60,9 @@ def getrgb(color):
     raise ValueError(f"unknown color specifier: {color!r}")
 
 
-_seen = {}  # the last colors read: the same few come back in most drawing calls (Pillow keeps them too)
-
-
+@functools.lru_cache  # the same few come back in most drawing calls
 def getcolor(color, mode):
     """`color` as a pixel of an image in `mode`."""
-    v = _seen.get((color, mode))
-    if v is None:
-        if len(_seen) > 127:
-            _seen.clear()
-        v = _seen[color, mode] = _getcolor(color, mode)
-    return v
-
-
-def _getcolor(color, mode):
     rgb, a = getrgb(color), 255
     if len(rgb) == 4:
         rgb, a = rgb[:3], rgb[3]

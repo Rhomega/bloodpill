@@ -110,19 +110,18 @@ priv fn ExactPhotoGate.feed_block(mut g: ExactPhotoGate, block: [u8], base: u64)
 /// straight into the final PNG buffer, keeping histogramming, Huffman emission,
 /// Adler-32 and IDAT CRC-32 cache-hot with zero full-frame intermediate copies.
 @overflow(wrap)
-priv fn encode_photo_stream(pixels: [u8], w: u32, h: u32, row: u64, stride: u64, raw_size: u64, rgb: bool, mut row_tmp: [u8]) -> Option<Vec<u8>> {
+priv fn encode_photo_stream(pixels: [u8], w: u32, h: u32, row: u64, stride: u64, raw_size: u64, rgb: bool, mut row_tmp: [u8], mut os: [u8]) -> u64 {
     let h64 = h.to_u64()
     let blocks = (raw_size + ZLIB_BLOCK_SIZE - 1) / ZLIB_BLOCK_SIZE
     // 8 sig + 25 IHDR + 8 IDAT hdr + 2 zlib hdr + body + 4 adler + 4 crc + 12 IEND + pad.
-    let cap = 43 + raw_size + blocks * 6 + 64
-    let out: Vec<u8> = Vec.filled(cap, 0)
+    // `os` comes from the caller, all zeros. Memory that is never written is never taken, and the finished file needs no copy.
+    if os.len() < 43 + raw_size + blocks * 6 + 64 { return 0 }
     let block_buf: Vec<u8> = Vec.filled(ZLIB_BLOCK_SIZE, 0)
     let scratch = HuffScratch.new()
     let gate = ExactPhotoGate.new(raw_size)
     let aborted = false
     let final_len: u64 = 0
     {
-        let os = out.view_of_mut()
         let bs = block_buf.view_of_mut()
         // PNG signature (0..8)
         let sig = b"\x89PNG\r\n\x1a\n"
@@ -214,36 +213,44 @@ priv fn encode_photo_stream(pixels: [u8], w: u32, h: u32, row: u64, stride: u64,
         final_len = iend + 12
         }
     }
-    if aborted { return .None }
-    out.truncate(final_len)
-    .Some(out)
+    if aborted { 0 } else { final_len }
 }
 
 /// Encode RGBA8, storing RGB8 when every alpha sample is 255.
-pub fn encode(source: view image.Image) -> Vec<u8> fails { image.Error } { encode_as(source, false)? }
+pub fn encode(source: view image.Image) -> Vec<u8> fails { image.Error } {
+    let out: Vec<u8> = Vec.filled(photo_room(source.w, source.h), 0)
+    let n = { let os = out.view_of_mut(); encode_photo(image.sheet(source), false, mut os)? }
+    if n > 0 { out.truncate(n); return out }
+    encode_as(image.sheet(source), false)?
+}
+
+/// Room for a whole file from `encode_photo`.
+pub fn photo_room(w: u32, h: u32) -> u64 { let raw = (1 + w.to_u64() * 4) * h.to_u64(); 43 + raw + (raw / ZLIB_BLOCK_SIZE + 1) * 6 + 64 }
+
+/// A photo's file straight into `out`, which is all zeros. Returns its length, or 0 for a picture that `encode_as` stores better.
+pub fn encode_photo(source: image.Sheet, keep_alpha: bool, mut out: [u8]) -> u64 fails { image.Error } {
+    image.sheet_whole(source)?
+    let rgb = !keep_alpha && image.opaque_fast(source.pixels); let h = source.h.to_u64()
+    let row = source.w.to_u64() * 4; let stride = 1 + source.w.to_u64() * (if rgb { 3 } else { 4 }); let raw_size = stride * h
+    if raw_size > 268_435_456 || raw_size < ZLIB_BLOCK_SIZE { return 0 }
+    let row_tmp: Vec<u8> = Vec.filled(stride, 0); let rt = row_tmp.view_of_mut()
+    if !sample_is_photo(source.pixels, row, h, stride, rgb, mut rt) { return 0 }
+    encode_photo_stream(source.pixels, source.w, source.h, row, stride, raw_size, rgb, mut rt, mut out)
+}
 
 /// Added for bloodpill: `keep_alpha` writes RGBA8 even when every pixel is opaque.
-pub fn encode_as(source: view image.Image, keep_alpha: bool) -> Vec<u8> fails { image.Error } {
+pub fn encode_as(source: image.Sheet, keep_alpha: bool) -> Vec<u8> fails { image.Error } {
     let w = source.w
     let h = source.h
-    let _ = image.source_bytes(source, image.MAX_RASTER_PIXELS)?
-    let rgb = !keep_alpha && image.opaque_fast(source.pixels.view_of())
+    image.sheet_whole(source)?
+    let rgb = !keep_alpha && image.opaque_fast(source.pixels)
     let row = w.to_u64() * 4
     let stride = 1 + w.to_u64() * (if rgb { 3 } else { 4 })
     let raw_size = stride * h.to_u64()
     if raw_size > 268_435_456 { fail image.Error.PixelLimit { w, h } }
-    if raw_size >= ZLIB_BLOCK_SIZE {
-        let row_tmp: Vec<u8> = Vec.filled(stride, 0)
-        let rt = row_tmp.view_of_mut()
-        if sample_is_photo(source.pixels.view_of(), row, h.to_u64(), stride, rgb, mut rt) {
-            if encode_photo_stream(source.pixels.view_of(), w, h, row, stride, raw_size, rgb, mut rt) is .Some(png) {
-                return png
-            }
-        }
-    }
     let raw: Vec<u8> = Vec.filled(raw_size, 0)
     let hint: u8 = 2u8
-    let px = source.pixels.view_of()
+    let px = source.pixels
     for y in 0..h.to_u64() {
         let start = y * row
         let cur = px[start..start + row]

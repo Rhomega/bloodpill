@@ -10,7 +10,7 @@ priv fn error_status(err: image.Error) -> i32 {
     match err {
         .Unsupported => UNSUPPORTED,
         .Malformed => DECODE_ERROR,
-        .PixelLimit { .. } => SIZE_ERROR,
+        .PixelLimit { .. } | .Room => SIZE_ERROR,
     }
 }
 

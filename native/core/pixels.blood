@@ -13,14 +13,37 @@ fn bits(s: [u8], mut d: [u8], w: u64, pack: bool) -> i32 {
     let row = (w + 7) / 8
     let h = (if pack { s.len() / w } else { d.len() / w })
     if s.len() != h * (if pack { w } else { row }) || d.len() != h * (if pack { row } else { w }) { return -1 }
-    for y in 0..h {
-        for x in 0..w {
-            let sh = (7 - x % 8).to_u8()
-            if pack { if s[y * w + x] != 0u8 { d[y * row + x / 8] = d[y * row + x / 8] | (1u8 << sh) } }
-            else { d[y * w + x] = if ((s[y * row + x / 8] >> sh) & 1u8) != 0u8 { 255u8 } else { 0u8 } }
+    let whole = w / 8
+    if pack {
+        for y in 0..h {
+            let from = s[y * w..(y + 1) * w]; let to = y * row
+            for k in 0..whole {
+                // The low bit of each byte that isn't zero, gathered into one byte, the first pixel uppermost.
+                let v = std.bytes.load_u64_le(from, k * 8); d[to + k] = gathered(v)
+            }
+            if w % 8 != 0 { let v: u8 = 0; for x in whole * 8..w { if from[x] != 0u8 { v = v | (1u8 << (7 - x % 8).to_u8()) } }; d[to + whole] = v }
         }
+        return 1
+    }
+    for y in 0..h {
+        let from = s[y * row..(y + 1) * row]; let to = y * w
+        for k in 0..whole { std.bytes.store_u64_le_slice(mut d, to + k * 8, eight_of(from[k])) }
+        for x in whole * 8..w { d[to + x] = if ((from[whole] >> (7 - x % 8).to_u8()) & 1u8) != 0u8 { 255u8 } else { 0u8 } }
     }
     1
+}
+@inline(always)
+@overflow(wrap)
+fn gathered(v: u64) -> u8 {
+    let low = 0x7f7f7f7f7f7f7f7fu64; let any = ((((v & low) + low) | v) >> 7) & 0x0101010101010101u64
+    ((any * 0x8040201008040201u64) >> 56).to_u8()
+}
+@inline(always)
+@overflow(wrap)
+fn eight_of(b: u8) -> u64 {
+    // One bit to a byte, the uppermost first, then 1 to 255.
+    let at = (b.to_u64() * 0x0101010101010101u64) & 0x0102040810204080u64; let low = 0x7f7f7f7f7f7f7f7fu64
+    (((at + low) >> 7) & 0x0101010101010101u64) * 255u64
 }
 
 /// Floyd-Steinberg, with Pillow's rounding.
@@ -44,14 +67,15 @@ fn dither(s: [u8], mut d: [u8], w: u64) {
     }
 }
 
-/// Copies a `w` x `h` box between images of `px` bytes per pixel. `mode`: 0 plain; 1 through a one-byte mask; 2 through the mask's alpha;
+/// Copies a `w` x `h` box between images of `px` bytes per pixel. `mode`: 0 plain; 1 through a one-byte mask; 2 through the mask's alpha
+/// (in both, the bits of `ink` are set in the source first);
 /// 3 and 4 the same with the color `ink` instead of a source; 5 `ink` through a one-byte mask onto an image that has alpha; 6 plain `ink`;
 /// 7 keeps the larger of the two bytes.
 @export("bp_paste")
 pub fn bp_paste(mut d: [u8], dw: u64, dx: u64, dy: u64, s: [u8], sw: u64, sx: u64, sy: u64, mask: [u8], mw: u64, mx: u64, my: u64, w: u64, h: u64, px: u64, mode: i32, ink: u32) -> i32 {
     if w == 0 || h == 0 { return 1 }
     let big: u64 = 1000000
-    if px == 0 || px > 4 || dw > big || sw > big || mw > big || dx + w > dw || dy > big || h > big || (dy + h) * dw * px > d.len() { return -1 }
+    if px == 0 || px > 4 || mode == 5 && px != 4 || dw > big || sw > big || mw > big || dx + w > dw || dy > big || h > big || (dy + h) * dw * px > d.len() { return -1 }
     let from_src = mode <= 2 || mode == 7
     if from_src && (sx + w > sw || sy > big || (sy + h) * sw * px > s.len()) { return -1 }
     let mp: u64 = if mode == 2 || mode == 4 { 4 } else { 1 }
@@ -82,13 +106,31 @@ fn paste_row(mut out: [u8], src: [u8], ms: [u8], px: u64, mode: i32, from_src: b
     if px == 4 {
         x = if from_src { if mp == 1 { mixed4(mut out, src, ms, 1, true, inks, false) } else { mixed4(mut out, src, ms, 4, true, inks, false) } }
             else if mode == 5 { mixed4(mut out, src, ms, 1, false, inks, true) } else { mixed4(mut out, src, ms, mp, false, inks, false) }
-    } else if px == 1 && mp == 1 { x = mixed1(mut out, src, ms, from_src, std.simd.u8x32.splat(c[0])) }
+    } else if px == 1 && mp == 1 {
+        let v = std.simd.u8x32.splat(c[0])
+        if w >= 32 {
+            // The last 32 are worked out first, from what is there now, and put down last.
+            if from_src { v = std.simd.u8x32.load(src, w - 32) }
+            let last = mix255(std.simd.u8x32.load(out, w - 32), v, std.simd.u8x32.load(ms, w - 32))
+            let _ = mixed1(mut out, src, ms, from_src, std.simd.u8x32.splat(c[0]))
+            last.store(mut out, w - 32)
+            return
+        }
+        if w >= 16 {
+            if from_src { v = join(std.simd.u8x16.load(src, 0), std.simd.u8x16.load(src, w - 16)) }
+            let t = mix255(join(std.simd.u8x16.load(out, 0), std.simd.u8x16.load(out, w - 16)), v, join(std.simd.u8x16.load(ms, 0), std.simd.u8x16.load(ms, w - 16)))
+            let q = t.to_array()
+            std.simd.u8x16.from_array([q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8], q[9], q[10], q[11], q[12], q[13], q[14], q[15]]).store(mut out, 0)
+            std.simd.u8x16.from_array([q[16], q[17], q[18], q[19], q[20], q[21], q[22], q[23], q[24], q[25], q[26], q[27], q[28], q[29], q[30], q[31]]).store(mut out, w - 16)
+            return
+        }
+    }
     while x < w {
         let m = ms[x * mp + mp - 1].to_u32()
         if m == 0 { x += 1; continue }
         let q = x * px
         for k in 0..px {
-            let v = if from_src { src[q + k] } else { c[k] }
+            let v = if from_src { src[q + k] | c[k] } else { c[k] }
             let t = m
             if mode == 5 && k != 3 { t = 255 - (255 - m) * (1 - (255 - out[q + 3].to_u32()) / 255) }
             out[q + k] = div255(out[q + k].to_u32() * (255 - t) + v.to_u32() * t).to_u8()
@@ -119,7 +161,7 @@ fn mixed4(mut d: [u8], s: [u8], ms: [u8], mp: u64, from_src: bool, ink: simd<u32
     while x + 8 <= w {
         let m = if mp == 1 { four_each(ms, x) } else { std.simd.u8x32.swizzle(std.simd.u8x32.load(ms, x * 4), a4) }
         let was = std.simd.u8x32.load(d, x * 4)
-        if from_src { v = std.simd.u8x32.load(s, x * 4) }
+        if from_src { v = std.simd.u8x32.load(s, x * 4) | u_b(ink) }
         let t = m
         // Onto a fully clear pixel the color goes in whole.
         if over_clear { let clear = std.simd.boolx32.select_u8(std.simd.u8x32.swizzle(was, a4) == zero, 255u8, 0u8); let any = std.simd.boolx32.select_u8(m == zero, 0u8, 255u8); t = m | (clear & any & color) }
@@ -309,6 +351,60 @@ fn toward(x: simd<i32, 8>, y: simd<i32, 8>, t: simd<f32, 8>) -> simd<i32, 8> {
     let h = std.simd.f32x8.min(std.simd.f32x8.max(v, std.simd.f32x8.splat(0.0f32)), std.simd.f32x8.splat(255.0f32))
     let n = near_int(h)
     plus(n, std.simd.i32x8.select(std.simd.i32x8.to_f32(n) > h, std.simd.i32x8.splat(-1), std.simd.i32x8.splat(0)))
+}
+
+/// Whether every fourth byte is 255.
+@export("bp_opaque")
+pub fn bp_opaque(p: [u8]) -> i32 { if opaque(p) { 1 } else { 0 } }
+
+/// The rarer ways to combine two images byte by byte, with Pillow's formulas. `how`: 0 add and 1 subtract, divided by `scale` and with `more` added; 2 screen,
+/// 3 soft light, 4 hard light, 5 overlay, 6 add and 7 subtract round the end, 8 and, 9 or, 10 either but not both.
+@export("bp_rarer")
+pub fn bp_rarer(a: [u8], b: [u8], mut d: [u8], how: i32, scale: f32, more: f32, solid: bool) -> i32 {
+    if a.len() != b.len() || d.len() != a.len() { return -1 }
+    match how {
+        0 => rarer(a, b, mut d, 0, scale, more), 1 => rarer(a, b, mut d, 1, scale, more), 2 => rarer(a, b, mut d, 2, scale, more), 3 => rarer(a, b, mut d, 3, scale, more),
+        4 => rarer(a, b, mut d, 4, scale, more), 5 => rarer(a, b, mut d, 5, scale, more), 6 => rarer(a, b, mut d, 6, scale, more), 7 => rarer(a, b, mut d, 7, scale, more),
+        8 => rarer(a, b, mut d, 8, scale, more), 9 => rarer(a, b, mut d, 9, scale, more), _ => rarer(a, b, mut d, 10, scale, more),
+    }
+    if solid && d.len() % 4 == 0 { bpil.solid(mut d) }
+    1
+}
+@inline(always) @overflow(wrap)
+fn rarer(a: [u8], b: [u8], mut d: [u8], how: i32, scale: f32, more: f32) {
+    let n = d.len(); let a = a[..n]; let b = b[..n]
+    for i in 0..n {
+        let x = a[i].to_i32(); let y = b[i].to_i32()
+        let v = match how {
+            0 => held_byte((x + y).to_f32() / scale + more), 1 => held_byte((x - y).to_f32() / scale + more),
+            2 => 255 - over255((255 - x) * (255 - y)),
+            3 => (((255 - x) * (x * y)) >> 16) + over255(x * (255 - over255((255 - x) * (255 - y)))),
+            4 => if y < 128 { x * y / 127 } else { 255 - (255 - y) * (255 - x) / 127 },
+            5 => if x < 128 { x * y / 127 } else { 255 - (255 - x) * (255 - y) / 127 },
+            6 => (x + y) & 255, 7 => (x - y) & 255,
+            8 => if x != 0 && y != 0 { 255 } else { 0 }, 9 => if x != 0 || y != 0 { 255 } else { 0 }, _ => if (x != 0) != (y != 0) { 255 } else { 0 },
+        }
+        d[i] = (if v < 0 { 0 } else if v > 255 { 255 } else { v }).to_u8()
+    }
+}
+/// A 255th, cut off, of a product of two bytes.
+@inline(always) @overflow(wrap)
+fn over255(p: i32) -> i32 { (p + 1 + (p >> 8)) >> 8 }
+@inline(always)
+fn held_byte(v: f32) -> i32 { if v > 0.0f32 { if v < 255.0f32 { v.to_i32() } else { 255 } } else { 0 } }
+/// Sharpening: `d` holds the blurred picture and becomes the sharp one. Bytes that differ from it by more than `least` move away by `percent`.
+@export("bp_sharper")
+pub fn bp_sharper(s: [u8], mut d: [u8], percent: i32, least: i32) -> i32 {
+    if s.len() != d.len() || percent > 1000000 || percent < -1000000 { return -1 }
+    sharper(s, mut d, percent, least); 1
+}
+@inline(never) @overflow(wrap)
+fn sharper(s: [u8], mut d: [u8], percent: i32, least: i32) {
+    let n = d.len(); let s = s[..n]
+    for i in 0..n {
+        let x = s[i].to_i32(); let e = x - d[i].to_i32(); let v = x + e * percent / 100
+        d[i] = (if (if e < 0 { -e } else { e }) <= least { x } else if v < 0 { 0 } else if v > 255 { 255 } else { v }).to_u8()
+    }
 }
 
 /// Turns and mirrors: 0 left-right, 1 top-bottom, 2 90, 3 180, 4 270 degrees counterclockwise, 5 transpose, 6 transverse.

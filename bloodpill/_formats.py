@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import bisect
+import io
 import os
 import struct
 import threading
@@ -12,8 +13,8 @@ from . import _pillow
 from ._pillow import NeedsPillow
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
-EXTENSION = {".png": "PNG", ".apng": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".jpe": "JPEG", ".jfif": "JPEG", ".webp": "WEBP", ".gif": "GIF", ".bmp": "BMP", ".dib": "DIB"}
-MIME = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp", "GIF": "image/gif", "BMP": "image/bmp"}
+EXTENSION = {".png": "PNG", ".apng": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".jpe": "JPEG", ".jfif": "JPEG", ".webp": "WEBP", ".gif": "GIF", ".bmp": "BMP", ".dib": "DIB", ".tif": "TIFF", ".tiff": "TIFF"}
+MIME = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp", "GIF": "image/gif", "BMP": "image/bmp", "TIFF": "image/tiff"}
 _PNG_MODE = {(1, 0): "1", (2, 0): "L", (4, 0): "L", (8, 0): "L", (16, 0): "I;16", (8, 2): "RGB", (16, 2): "RGB", (1, 3): "P", (2, 3): "P", (4, 3): "P", (8, 3): "P",
              (8, 4): "LA", (16, 4): "LA", (8, 6): "RGBA", (16, 6): "RGBA"}
 #: First bytes of formats this package knows by name but can't read.
@@ -27,6 +28,8 @@ class Header:
     def __init__(self, format, mode, size, info, load):
         self.format, self.mode, self.size, self.info, self.load = format, mode, size, info, load
         self.extra = {}
+        self.check = None  # a quicker way than load() to see that the file is whole
+        self.end = None  # and quicker still: what a whole file ends in, if that is enough
 
 
 class Broken(OSError):
@@ -40,19 +43,108 @@ def name_of(data):
     return next((n for magic, n in _OTHERS if data.startswith(magic)), None)
 
 
-def read(data):
-    """A Header, or None when the format isn't one BloodPill reads. Raises Broken for damaged files."""
+class Source:
+    """A file that is read only as far as it is needed: first its start, and the rest when someone asks for the pixels. Until then it
+    has to stay as it is, as with Pillow. A file that fits into the first read is done with at once."""
+
+    FIRST = 1 << 16
+
+    def __init__(self, f, own=False):
+        """`f` is an open file, which is closed after use if it is our `own`, or all of a file's bytes."""
+        self.f, self.own, self.data, self._lock = f, own, b"", threading.Lock()
+        if isinstance(f, bytes):
+            self.f, self.data = None, f
+            return
+        try:
+            self.more(self.FIRST)
+        except BaseException:
+            self.close()
+            raise
+
+    def more(self, n):
+        """Reads on until `data` has `n` bytes or the file ends. A short answer doesn't mean the end, except an empty one."""
+        parts, got = [self.data], len(self.data)
+        while got < n:
+            d = self.f.read(n - got)
+            if not d:
+                self.data = b"".join(parts)
+                return self.close()
+            parts.append(d)
+            got += len(d)
+        self.data = b"".join(parts)
+
+    def header(self):
+        """What `read` says. Only a file whose header doesn't fit into the start is read further."""
+        while True:
+            head = why = None
+            try:
+                head = read(self.data, self.all)
+            except Broken as e:
+                why = str(e)
+            if self.f is None or why is None:
+                if head and self.f is not None:
+                    self.data = None  # all() starts over
+                return head, why
+            self.more(len(self.data) * 16) if len(self.data) == self.FIRST else self.all()
+
+    def all(self):
+        """The whole file."""
+        with self._lock:
+            f = self.f
+            if f is not None:
+                f.seek(0)
+                self.data = f.read()
+                self.close()
+            elif self.data is None:
+                raise ValueError("Operation on closed image")
+            return self.data
+
+    def ends_in(self, mark):
+        """Whether these are the file's last bytes, without reading the rest. If so, it is done with, as after Pillow's verify()."""
+        with self._lock:
+            f = self.f
+            if f is None:
+                return self.data is not None and self.data.endswith(mark)
+            f.seek(-len(mark), 2)
+            if f.read() != mark:
+                return False
+            if self.own:
+                self.close()
+            return True
+
+    def again(self):
+        """The file from its start, for another reader."""
+        if self.f is None:
+            return io.BytesIO(self.data)
+        self.data = None
+        if self.own and not isinstance(self.f, io.BufferedReader):
+            self.f = io.BufferedReader(self.f)  # one for good, since a reader that is let go of closes the file
+        self.f.seek(0)
+        return self.f
+
+    def close(self):
+        """Lets go of the file. One that the caller opened stays open."""
+        f, self.f = self.f, None
+        if self.own and f is not None:
+            f.close()
+
+
+def read(data, whole):
+    """A Header, or None when the format isn't one BloodPill reads. Raises Broken for damaged files, and when `data`, the start of the
+    file, ends too early. `whole()` gives all of it."""
     try:
         if data.startswith(PNG_MAGIC):
-            return _png(data)
+            return _png(data, whole)
         if data.startswith(b"\xff\xd8\xff"):
-            return _jpeg(data)
+            return _jpeg(data, whole)
         if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-            return _webp(data)
+            return _webp(whole())  # what it says about itself may come after the pixels
         if data[:6] in (b"GIF87a", b"GIF89a"):
-            return _gif(data)
+            return _gif(data, whole)
         if data[:2] == b"BM":
-            return _bmp(data)
+            return _bmp(data, whole)
+        if data[:4] in (b"II*\0", b"MM\0*"):
+            return _tiff(data, whole)
     except (struct.error, IndexError, zlib.error, UnicodeDecodeError, ValueError) as e:
         raise Broken(f"broken file header: {e}") from e
     return None
@@ -105,7 +197,7 @@ def _inflate(d):
     return out
 
 
-def _png(data):
+def _png(data, whole):
     at, info, color, depth, plte, n = 8, {}, None, None, None, len(data)
     text, frames = _Text(), 1
     size = None
@@ -166,6 +258,8 @@ def _png(data):
     first, mode = length, _PNG_MODE[depth, color]
 
     def load():
+        data = whole()
+        n = len(data)
         got = N.png_decode(memoryview(data)[at + 8:], first, *size, depth, color, 1 if info.get("interlace") else 0)
         if got is None:
             raise Broken("image file is truncated or broken")
@@ -178,16 +272,39 @@ def _png(data):
                 break
             try:
                 if c == b"eXIf":
-                    h.info["exif"] = b"Exif\0\0" + bytes(d)
+                    info["exif"] = b"Exif\0\0" + bytes(d)
                 _text(c, d, text)
             except (ValueError, zlib.error, IndexError):
                 pass
             p += 12 + ln
-        h.info.update(text)
+        info.update(text)
         return mode, px
+
+    def check():
+        # The checksums of the pixels and of all that follows them, as in Pillow; those before are checked when the file is opened.
+        data = memoryview(whole())
+        p, n = at, len(data)
+        while p + 8 <= n:
+            ln, c = struct.unpack_from(">I4s", data, p)
+            if c == b"IEND":
+                return
+            if not c.replace(b"_", b"a").isalnum():
+                raise SyntaxError(f"broken PNG file (chunk {c!r})")
+            end = p + 8 + ln
+            if end > n:
+                raise Broken("Truncated File Read")
+            if end + 4 > n:
+                raise SyntaxError(f"broken PNG file (incomplete checksum in {c!r})")
+            if zlib.crc32(data[p + 4:end]) != struct.unpack_from(">I", data, end)[0]:
+                raise SyntaxError(f"broken PNG file (bad header checksum in {c!r})")
+            p = end + 4
+        if n - p >= 4:
+            raise SyntaxError(f"broken PNG file (chunk {bytes(data[p + 4:])!r})")
+        raise Broken("truncated PNG file")
 
     h = Header("PNG", mode, size, info, load)
     h.extra = {"text": text, "palette": plte}
+    h.check = check
     return h
 
 
@@ -264,12 +381,15 @@ def save_png(im, o):
     exif = _exif_bytes(o.get("exif"))
     if exif:
         out.append(_chunk(b"eXIf", exif[6:] if exif.startswith(b"Exif\0\0") else exif))
-    out.append(_chunk(b"IDAT", body))
+    if len(body) < 1 << 20:
+        out.append(_chunk(b"IDAT", body))
+    else:
+        out += [struct.pack(">I", len(body)) + b"IDAT", body, struct.pack(">I", zlib.crc32(body, zlib.crc32(b"IDAT")))]
     for c in chunks:
         if c[0][1:2].islower() and len(c) == 3 and c[2]:
             out.append(_chunk(c[0], c[1]))
     out.append(_chunk(b"IEND", b""))
-    return b"".join(out)
+    return b"".join(out) if len(body) < 1 << 20 else tuple(out)  # a large one is written piece by piece, not copied once more
 
 
 def _exif_bytes(e):
@@ -278,7 +398,7 @@ def _exif_bytes(e):
 
 # ---- JPEG ----
 
-def _jpeg(data):
+def _jpeg(data, whole):
     at, info, icc, size, n, comps, extra = 2, {}, [], None, len(data), 0, {}
     quant, sampling, bits, adobe = {}, [], 8, None
     while True:
@@ -341,17 +461,23 @@ def _jpeg(data):
         info["icc_profile"] = b"".join(p[14:] for p in icc) if icc[0][13] == len(icc) else None
     if bits != 8 or comps not in (1, 3):
         return None  # CMYK and 12-bit: Pillow's
+    mode = "L" if comps == 1 else "RGB"
+    more = {"quantization": quant, "layer": sampling, "layers": comps, "shrink": 1, "size": size}  # 2, 4 or 8 after draft(), and what that leaves
 
     def load():
-        w, _ = h.size
-        got = N.decode(data, 8 // h.shrink)
-        if got is None or got[0] != struct.pack("<II", *h.size):
+        px = N.jpeg(whole(), 8 // more["shrink"], more["size"], comps == 1)
+        if px is None:
             raise Broken("image file is truncated or broken")
-        return ("L", N.convert(got[1], w, 10, b"", len(got[1]) // 4)) if comps == 1 else ("RGB", got[1])
+        return mode, px
 
-    h = Header("JPEG", "L" if comps == 1 else "RGB", size, info, load)
-    h.shrink = 1  # 2, 4 or 8 after draft()
-    h.extra = {"quantization": quant, "layer": sampling, "layers": comps}
+    def check():
+        # Pillow looks no further than the header. This also looks for the mark at the end, which a file that was cut short lacks.
+        # Without it the pixels decide. Damage further in shows when the picture is loaded.
+        if whole().rfind(b"\xff\xd9", at) < 0:
+            load()
+
+    h = Header("JPEG", mode, size, info, load)
+    h.extra, h.check, h.end = more, check, b"\xff\xd9"
     return h
 
 
@@ -370,7 +496,7 @@ def save_jpeg(im, o):
     if mode == "RGB":
         body = N.save(im._buf, w, h, 1 if sub in (0, "4:4:4") else 0, q)
     else:
-        body = N.save(N.convert(im._buf, w, 0, b"", w * h * 4), w, h, 4, q)
+        body = N.save(im._buf, w, h, 4, q)
     if body is None:
         raise OSError("encoder error when writing image file")
     dpi, extra = [round(v) for v in o.get("dpi", (0, 0))], []
@@ -480,11 +606,11 @@ def save_webp(im, o):
     return b"RIFF" + struct.pack("<I", len(body) + 4) + b"WEBP" + body
 
 
-def _gif(data):
+def _gif(data, whole):
     if len(data) < 13:
         raise Broken("broken file header")
     w, h, flags, bg = struct.unpack_from("<HHBB", data, 6)
-    reel = Reel(data, w, h)
+    reel = Reel(data, w, h, whole)
     if not reel.delays or not w or not h:
         raise Broken("image file is truncated or broken")
     info = {"version": data[:6]}
@@ -495,7 +621,7 @@ def _gif(data):
     reel.tell(0, info)
 
     def load():
-        one = Reel(data, w, h)
+        one = Reel(whole(), w, h)
         return one.mode, one.start()
 
     hd = Header("GIF", reel.mode, (w, h), info, load)
@@ -506,15 +632,25 @@ def _gif(data):
 class Reel:
     """Plays a GIF. It remembers where it is, so that the next frame takes only that frame's work."""
 
-    def __init__(self, data, w, h):
+    def __init__(self, data, w, h, whole=None):
+        """`data` may be the start of the file, up to its first frame at least, if `whole()` gives all of it."""
+        self._rest = whole
         self.data, self.size, self._whole, self._said = data, (w, h), False, (None, b"")
         self._map(False)
         self.lock = threading.Lock()  # two threads that play one image take turns
         self.state = bytearray(13 * 8)  # GIF_STATE in play.blood, which also says what the numbers mean
         self.scratch, self.joined, self.kept = bytearray(), bytearray(), bytearray()
 
+    def _all(self):
+        rest = self._rest
+        if rest is not None:
+            self.data, self._rest = rest(), None
+
     def _map(self, whole):
-        got = memoryview(N.gif_map(self.data, whole)).cast("I")
+        got = N.gif_map(self.data, whole)
+        if got is None:
+            raise Broken("image file is truncated or broken")
+        got = memoryview(got).cast("I")
         n, self.mode, self.loop = got[0], "RGBA" if got[1] else "RGB", got[2]
         self.delays, self.comments, self.places = got[3:3 + n], got[3 + n::2].tolist(), got[4 + n::2].tolist()
 
@@ -522,6 +658,7 @@ class Reel:
     def frames(self):
         """How many there are. Counting them goes through the whole file, so it waits until someone asks."""
         if not self._whole:
+            self._all()
             self._map(True)
             self._whole = True
         return len(self.delays)
@@ -558,6 +695,7 @@ class Reel:
         n = self.size[0] * self.size[1] * 4
         if n > 4 * 32_000_000:  # as in bp_gif_play
             raise Broken("image file is truncated or broken")
+        self._all()
         self.state[:] = bytes(len(self.state))
         px = px if px is not None and len(px) == n else N.room(n)
         self.go(0, px, self.mode == "RGB")
@@ -568,7 +706,8 @@ class Reel:
         while True:
             got = N.gif_play(self.data, px, self.state, self.scratch, self.joined, self.kept, frame + 1, solid)
             if got == 1:
-                if self.data[memoryview(self.state).cast("Q")[0]] == 0x3B:  # that was the last one
+                at = memoryview(self.state).cast("Q")[0]
+                if self.data[at:at + 1] in (b"", b";"):  # that was the last one
                     self.scratch, self.joined, self.kept = bytearray(), bytearray(), bytearray()
                 return
             if got != 2:
@@ -739,44 +878,228 @@ def save_gif(im, o):
     return b"".join(out)
 
 
-def _bmp(data):
+def _bmp(data, whole):
     hs = struct.unpack_from("<I", data, 14)[0]
     if hs < 40:
         return None
-    w, h, _planes, bits, comp = struct.unpack_from("<iiHHI", data, 18)
+    w, h, planes, bits, comp = struct.unpack_from("<iiHHI", data, 18)
+    if bits == 8 and not comp and w > 0 and h:
+        return _bmp8(data, whole, hs, w, h)
     if bits not in (24, 32) or comp not in (0, 3) or w <= 0 or not h:
-        return None  # palettes and run lengths: Pillow's
-    xr, yr = struct.unpack_from("<ii", data, 38)
+        return None  # smaller palettes and run lengths: Pillow's
+    xr, yr = struct.unpack_from("<II", data, 38)
     alpha = bits == 32 and comp == 3 and hs >= 56 and struct.unpack_from("<I", data, 66)[0] == 0xFF000000
     mode = "RGBA" if alpha else "RGB"
-    return Header("BMP", mode, (w, abs(h)), {"dpi": (xr / 39.3701, yr / 39.3701), "compression": comp}, lambda: (mode, _any(data, alpha, (w, abs(h)))))
+
+    def load():
+        d = whole()
+        row = w * bits // 8
+        gap = -row % 4
+        less = struct.unpack_from("<I", d, 10)[0] + (row + gap) * abs(h) - len(d)
+        if 0 < less <= gap:  # only what fills up the last row is missing
+            d += bytes(less)
+        if planes != 1:  # nobody minds
+            d = d[:26] + b"\1\0" + d[28:]
+        return mode, _any(d, alpha, (w, abs(h)))
+    return Header("BMP", mode, (w, abs(h)), {"dpi": (xr / 39.3701, yr / 39.3701), "compression": comp}, load)
+
+
+_GRAYS = bytes(v for i in range(256) for v in (i, i, i, 0))
+
+
+def _bmp8(data, whole, hs, w, h):
+    """One byte a pixel, gray or with a palette."""
+    xr, yr, used = struct.unpack_from("<III", data, 38)
+    used = used or 256
+    at, start = 14 + hs, struct.unpack_from("<I", data, 10)[0]
+    if not 2 < used <= 256 or start < at + used * 4:
+        return None
+    tab = data[at:at + used * 4]
+    if len(tab) < used * 4:
+        raise Broken("broken file header: no palette")
+    pal = bytearray(used * 3)
+    pal[0::3], pal[1::3], pal[2::3] = tab[2::4], tab[1::4], tab[0::4]
+    mode = "L" if tab == _GRAYS[:used * 4] or pal == bytes(v for i in range(used) for v in (i, i, i)) else "P"
+
+    def load():
+        d, row, n = memoryview(whole())[start:], w + 3 & ~3, abs(h)
+        if len(d) < row * (n - 1) + w:
+            raise Broken("image file is truncated or broken")
+        px = N.rows(d, w, n, row, h > 0)
+        if px is None:
+            raise Broken("image file is truncated or broken")
+        return mode, px
+
+    head = Header("BMP", mode, (w, abs(h)), {"dpi": (xr / 39.3701, yr / 39.3701), "compression": 0}, load)
+    head.extra = {"palette": bytes(pal) if mode == "P" else None}
+    return head
+
+
+# ---- TIFF ----
+
+#: What a plain TIFF file may say about itself to be read here; anything more, and Pillow reads it. Values by tag number, where only some will do.
+_TIFF = {254: (0,), 256: None, 257: None, 258: None, 259: (1,), 262: (1, 2, 3), 273: None, 274: (1,), 277: (1, 2, 3, 4), 278: None, 279: None, 282: None, 283: None, 284: (1,), 296: None,
+         305: None, 306: None, 320: None, 338: (2,), 339: None}
+_TIFF_TYPES = {1: ("B", 1), 2: ("s", 1), 3: ("H", 2), 4: ("I", 4), 5: ("II", 8)}
+
+
+def _tiff(data, whole):
+    """The plain kind: one picture, not compressed, in strips. None for any other, or when the description lies further on in the file."""
+    e = "<" if data[:2] == b"II" else ">"
+    at = struct.unpack_from(e + "I", data, 4)[0]
+    if at + 2 > len(data):
+        return None
+    n = struct.unpack_from(e + "H", data, at)[0]
+    if not n or at + 2 + n * 12 + 4 > len(data) or struct.unpack_from(e + "I", data, at + 2 + n * 12)[0]:
+        return None
+    tags = {}
+    for i in range(at + 2, at + 2 + n * 12, 12):
+        tag, kind, count = struct.unpack_from(e + "HHI", data, i)
+        if tag not in _TIFF or tag in tags or kind not in _TIFF_TYPES or not count or count > 1 << 16:
+            return None
+        code, size = _TIFF_TYPES[kind]
+        p = i + 8 if size * count <= 4 else struct.unpack_from(e + "I", data, i + 8)[0]
+        if p + size * count > len(data):
+            return None
+        if (kind == 2) != (tag in (305, 306)) or kind == 5 and tag not in (282, 283) or tag == 320 and kind != 3:
+            return None
+        if kind == 2:
+            v = data[p:p + count].split(b"\0")[0].decode("latin-1")
+        else:
+            v = struct.unpack_from(f"{e}{count}{code}" if kind != 5 else e + code * count, data, p)
+            if kind == 5:
+                if not all(v[1::2]):
+                    return None
+                v = tuple(a / b for a, b in zip(v[::2], v[1::2]))
+            if _TIFF[tag] is not None and (count > 1 or v[0] not in _TIFF[tag]) or count > 1 and tag in (256, 257, 277, 278, 282, 283, 296):
+                return None
+            if count == 1:
+                v = v[0]
+        tags[tag] = v
+    w, h, k, light, starts, sizes = (tags.get(t) for t in (256, 257, 277, 262, 273, 279))
+    k = k or 1
+    bits = tags.get(258, 1)
+    if bits != 1 and bits != 8 and bits != 16:
+        bits = 8 if k > 1 and bits == (8,) * k else 0
+    mode = {(1, 1, 1): "1", (1, 1, 8): "L", (1, 2, 8): "LA", (1, 1, 16): "I;16" if e == "<" else None, (2, 3, 8): "RGB", (2, 4, 8): "RGBA", (3, 1, 8): "P"}.get((light, k, bits))
+    if not isinstance(w, int) or not isinstance(h, int) or not w or not h or mode is None or starts is None or sizes is None or 259 not in tags or (338 in tags) != (k in (2, 4)):
+        return None
+    if tags.get(339, 1) not in (1, (1,) * k):
+        return None
+    colors = tags.get(320)
+    if (mode == "P") != (type(colors) is tuple and len(colors) == 768):
+        return None
+    starts, sizes = ((v,) if isinstance(v, int) else v for v in (starts, sizes))
+    row, tall = (w * k * bits + 7) // 8, tags.get(278, h)
+    if not isinstance(tall, int) or not tall or len(starts) != len(sizes) or len(starts) != (h + tall - 1) // tall:
+        return None
+    if any(n != row * min(tall, h - i * tall) for i, n in enumerate(sizes)):
+        return None
+    info = {"compression": "raw"}
+    x, y, unit = tags.get(282, 1), tags.get(283, 1), tags.get(296)
+    if x and y:
+        if unit == 3:
+            info["dpi"] = x * 2.54, y * 2.54
+        elif unit in (2, None):
+            info["dpi"] = x, y
+        if unit not in (2, 3):
+            info["resolution"] = x, y
+
+    def load():
+        d = memoryview(whole())
+        if all(a + n == b for a, n, b in zip(starts, sizes, starts[1:])):
+            d = d[starts[0]:starts[0] + row * h]
+        else:
+            d = memoryview(b"".join(d[a:a + n] for a, n in zip(starts, sizes)))
+        if len(d) != row * h:
+            raise Broken("image file is truncated or broken")
+        if mode == "RGB":
+            return mode, N.convert(d, w, 5, b"", w * h * 4)
+        if mode == "LA":
+            return mode, N.convert(d, w, 7, b"", w * h * 4)
+        if mode == "1":
+            return mode, N.convert(d, w, 25, b"", w * h)
+        return mode, d  # as they lie in the file
+
+    head = Header("TIFF", mode, (w, h), info, load)
+    head.extra = {"tag_v2": tags, "palette": bytes(v >> 8 for i in range(256) for v in colors[i::256]) if colors else None}
+    return head
 
 
 def save_bmp(im, o):
     w, h = im.size
     if im.mode == "RGBA":
-        row = w * 4
-        px = bytearray(im._buf)
-        px[0::4], px[2::4] = px[2::4], px[0::4]
+        row, how = w * 4, (31, 4, 4)
         head = struct.pack("<IiiHHIIiiII", 108, w, h, 1, 32, 3, row * h, 3780, 3780, 0, 0) + struct.pack("<IIII", 0xFF0000, 0xFF00, 0xFF, 0xFF000000) + b"BGRs" + b"\0" * 48
         tab = b""
     elif im.mode in ("RGB",):
-        row, px = w * 3, N.convert(im._buf, w, 20, b"", w * h * 3)
+        row, how = w * 3, (20, 4, 3)
         head, tab = struct.pack("<IiiHHIIiiII", 40, w, h, 1, 24, 0, (row + 3 & ~3) * h, 3780, 3780, 0, 0), b""
     elif im.mode in ("L", "P"):
-        row, px = w, im._buf
-        pal = im._palette if im.mode == "P" else bytes(v for i in range(256) for v in (i, i, i))
-        tab = b"".join(bytes((pal[i + 2], pal[i + 1], pal[i], 0)) for i in range(0, len(pal) // 3 * 3, 3))
+        row, how = w, (0, 1, 1)
+        tab = _GRAYS
+        if im.mode == "P":
+            pal = im._palette or b""
+            pal = pal[:len(pal) // 3 * 3]
+            tab = bytearray(len(pal) // 3 * 4)
+            tab[0::4], tab[1::4], tab[2::4] = pal[2::3], pal[1::3], pal[0::3]
         head = struct.pack("<IiiHHIIiiII", 40, w, h, 1, 8, 0, (row + 3 & ~3) * h, 3780, 3780, len(tab) // 4, len(tab) // 4)
     else:
         raise OSError(f"cannot write mode {im.mode} as BMP")
-    pad, m = b"\0" * (-row % 4), memoryview(px)
     off = 14 + len(head) + len(tab)
-    body = b"".join(x for y in range(h - 1, -1, -1) for x in (m[y * row:(y + 1) * row], pad))
-    return b"BM" + struct.pack("<IHHI", off + len(body), 0, 0, off) + head + tab + body
+    head = b"BM" + struct.pack("<IHHI", off + (row + 3 & ~3) * h, 0, 0, off) + head + tab
+    out = N.bmp(im._buf, w, *how, head) if w and h else head
+    if out is None:
+        raise OSError("encoder error when writing image file")
+    return out
 
 
-SAVE = {"PNG": save_png, "JPEG": save_jpeg, "JPG": save_jpeg, "WEBP": save_webp, "GIF": save_gif, "BMP": save_bmp}
+def save_tiff(im, o):
+    """Without compression, the same file as Pillow writes. Anything more is left to Pillow."""
+    (w, h), mode = im.size, im.mode
+    if not o.keys() <= {"dpi", "compression"} or o.get("compression", im.info.get("compression") or "raw") not in (None, "raw", 0) or im.info.get("icc_profile") or hasattr(im, "tag_v2") or not w or not h:
+        raise NeedsPillow("Saving this kind of TIFF file")
+    dpi = o.get("dpi")
+    if dpi and not (type(dpi) is tuple and len(dpi) == 2 and all(type(v) is int and 0 < v < 1 << 31 for v in dpi)) or mode not in _TIFF_SAVE or w * h >= 1 << 28:
+        raise NeedsPillow("Saving this kind of TIFF file")
+    k, bits, light, how = _TIFF_SAVE[mode]
+    n, far, tags = (w * k * bits + 7) // 8 * h, b"", [(256, 4, 1, w), (257, 4, 1, h)]
+    at = 14 + 12 * (8 + (bits > 1) + (k > 1) + (k in (2, 4)) + (mode == "P") + 3 * bool(dpi))
+    if bits > 1:
+        if k == 1:
+            tags.append((258, 3, 1, bits))
+        elif k == 2:
+            tags.append((258, 3, 2, bits | bits << 16))
+        else:
+            tags.append((258, 3, k, at))
+            far = struct.pack(f"<{k}H", *(bits,) * k)
+    tags += [(259, 3, 1, 1), (262, 3, 1, light), (273, 4, 1, 0)]
+    if k > 1:
+        tags.append((277, 3, 1, k))
+    tags += [(278, 4, 1, h), (279, 4, 1, n)]
+    if dpi:
+        tags += [(282, 5, 1, at + len(far)), (283, 5, 1, at + len(far) + 8)]
+        far += struct.pack("<4I", dpi[0], 1, dpi[1], 1)
+    tags.append((284, 3, 1, 1))
+    if dpi:
+        tags.append((296, 3, 1, 2))
+    if mode == "P":
+        pal = im._palette or b""
+        pal = pal[:len(pal) // 3 * 3]
+        tags.append((320, 3, 768, at + len(far)))
+        far += b"".join(bytes(b for v in pal[i::3] for b in (0, v)).ljust(512, b"\0") for i in range(3))
+    if k in (2, 4):
+        tags.append((338, 3, 1, 2))
+    start = at + len(far)
+    head = struct.pack("<2sHIH", b"II", 42, 8, len(tags)) + b"".join(struct.pack("<HHII", *t[:3], start if t[0] == 273 else t[3]) for t in tags) + bytes(4) + far
+    return head, im._buf if how is None else N.convert(im._buf, w, how | 256, b"", n)
+
+
+#: values a pixel, bits a value, what they mean to TIFF, how they are laid out
+_TIFF_SAVE = {"1": (1, 1, 1, 24), "L": (1, 8, 1, None), "I;16": (1, 16, 1, None), "P": (1, 8, 3, None), "LA": (2, 8, 1, 6), "RGB": (3, 8, 2, 4), "RGBA": (4, 8, 2, None)}
+
+
+SAVE = {"PNG": save_png, "JPEG": save_jpeg, "JPG": save_jpeg, "WEBP": save_webp, "GIF": save_gif, "BMP": save_bmp, "TIFF": save_tiff}
 
 
 def format_for(path):

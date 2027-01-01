@@ -46,6 +46,17 @@ pub fn bp_open(ctx: u64, data: [u8], eighths: u32) -> i32 needs { Host } {
     Host.bytes(ctx, img.pixels.view_of())
 }
 
+/// A JPEG of `w` by `h` pixels, at `eighths` of its size, onto `d`: RGBA, or a byte to a pixel with `gray`. Answers 2 when `d` is empty
+/// and the file looks worth making room for.
+@export("bp_jpeg")
+pub fn bp_jpeg(data: [u8], mut d: [u8], w: u32, h: u32, eighths: u32, gray: bool) -> i32 {
+    let (x, y) = image.jpeg_decode_onto(data, wide_caps(), image.JpegOptions { scale: eighths, one_byte: gray }, mut d) catch {
+        image.Error.Room => return if d.len() == 0 { 2 } else { REFUSED },
+        _ => return REFUSED,
+    }
+    if x == w && y == h { OK } else { REFUSED }
+}
+
 /// A GIF without its pixels, up to its first frame or to the end, in 32-bit words: how many frames, whether the first has a see-through
 /// color, how often it repeats plus one (0: not said), each frame's delay in ms (all ones: none), and for each comment its frame and place.
 @export("bp_gif_map")
@@ -74,8 +85,9 @@ pub fn bp_gif_play(data: [u8], mut canvas: [u8], mut state: [u64], mut scratch: 
 }
 
 /// Rows of 1, 2 or 4 bytes per pixel, or packed bits, to a zlib stream of PNG rows. `kind`: 0 RGB in four bytes, 1 RGBA, 2 smaller pixels.
+/// A photo goes straight into `room`, if that is large enough (`bp_png_room`) and all zeros: then the answer is where its stream ends, and it starts at 41.
 @export("bp_png_zlib")
-pub fn bp_png_zlib(ctx: u64, px: [u8], w: u32, h: u32, kind: i32, row_bytes: u32, bpp: u32, adaptive: bool) -> i32 needs { Host } {
+pub fn bp_png_zlib(ctx: u64, px: [u8], w: u32, h: u32, kind: i32, row_bytes: u32, bpp: u32, adaptive: bool, mut room: [u8]) -> i32 needs { Host } {
     if kind == 2 {
         let n = row_bytes.to_u64() * h.to_u64()
         if n == 0 || n != px.len() || n + h.to_u64() > image.NATIVE_MAX_BYTES { return REFUSED }
@@ -84,26 +96,43 @@ pub fn bp_png_zlib(ctx: u64, px: [u8], w: u32, h: u32, kind: i32, row_bytes: u32
     }
     let bytes = image.pixel_bytes(w, h, image.MAX_RASTER_PIXELS) catch { _ => return REFUSED }
     if bytes != px.len() { return REFUSED }
-    let img = image.Image { w, h, pixels: copy_of(px) }
     // The encoder drops the fourth byte only when it is 255 everywhere, and the caller writes "RGB" in the header either way.
-    if kind == 0 { solid(mut img.pixels.view_of_mut()) }
-    let out = image.png.encode_as(img, kind == 1) catch { _ => return REFUSED }
+    if kind == 0 && !image.opaque_fast(px) {
+        let own = copy_of(px)
+        solid(mut own.view_of_mut())
+        return zlib_part(ctx, own.view_of(), w, h, false, mut room)
+    }
+    zlib_part(ctx, px, w, h, kind == 1, mut room)
+}
+
+@export("bp_png_room")
+pub fn bp_png_room(w: u32, h: u32) -> u64 { image.png.photo_room(w, h) }
+
+priv fn zlib_part(ctx: u64, px: [u8], w: u32, h: u32, alpha: bool, mut room: [u8]) -> i32 needs { Host } {
+    if room.len() > 0 {
+        let n = image.png.encode_photo(image.Sheet { w, h, pixels: px }, alpha, mut room) catch { _ => return REFUSED }
+        if n >= 57 { return (n - 16).to_i32() }
+    }
+    let out = image.png.encode_as(image.Sheet { w, h, pixels: px }, alpha) catch { _ => return REFUSED }
     // Signature (8), IHDR (25), IDAT length and name (8) ahead; CRC (4) and IEND (12) behind.
     if out.len() < 57 { return REFUSED }
     Host.bytes(ctx, out.view_of()[41..out.len() - 16])
 }
 
-/// RGBA pixels to a whole file. `kind`: 0 JPEG 4:2:0, 1 JPEG 4:4:4, 2 lossless WebP, 3 GIF (256 colors at most), 4 gray JPEG.
+/// RGBA pixels to a whole file. `kind`: 0 JPEG 4:2:0, 1 JPEG 4:4:4, 2 lossless WebP, 3 GIF (256 colors at most), 4 gray JPEG, which takes one byte to a pixel.
 @export("bp_save")
 pub fn bp_save(ctx: u64, px: [u8], w: u32, h: u32, kind: i32, quality: u32) -> i32 needs { Host } {
+    if kind == 0 || kind == 1 || kind == 4 {
+        let own = image.Sheet { w, h, pixels: px }
+        let out = if kind == 4 { image.jpeg.encode_gray(px, w, h, quality) catch { _ => return REFUSED } }
+            else if kind == 1 { image.jpeg.encode(own, quality) catch { _ => return REFUSED } } else { image.jpeg.encode_420(own, quality) catch { _ => return REFUSED } }
+        return Host.bytes(ctx, out.view_of())
+    }
     let bytes = image.pixel_bytes(w, h, image.MAX_RASTER_PIXELS) catch { _ => return REFUSED }
     if bytes != px.len() { return REFUSED }
     let img = image.Image { w, h, pixels: copy_of(px) }
     let out = match kind {
-        0 => image.jpeg.encode_420(img, quality) catch { _ => return REFUSED },
-        1 => image.jpeg.encode(img, quality) catch { _ => return REFUSED },
         2 => image.webp_encode(img) catch { _ => return REFUSED },
-        4 => image.jpeg.encode_gray(img, quality) catch { _ => return REFUSED },
         _ => image.gif_encode(img) catch { _ => return REFUSED },
     }
     Host.bytes(ctx, out.view_of())

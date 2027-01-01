@@ -50,7 +50,14 @@ static int put_row(const struct call *c, uint8_t *d, uint32_t dx, const uint8_t 
     if (depth < 8) {
         const int per = 8 / depth, mask = (1 << depth) - 1;
         const int mul = color == 3 ? 1 : 255 / mask;
-        for (int x = 0; x < n; x++) {
+        int x = 0;
+        if (depth == 1 && dx == 1) for (; x + 8 <= n; x += 8) { /* eight at a time: each byte gets its own bit, then becomes 0 or 1 */
+            uint64_t v = (s[x / 8] * 0x0101010101010101ull) & 0x0102040810204080ull;
+            v = ((v + 0x7f7f7f7f7f7f7f7full) | v) >> 7 & 0x0101010101010101ull;
+            v *= (unsigned)mul;
+            memcpy(d + x, &v, 8);
+        }
+        for (; x < n; x++) {
             int shift = 8 - depth * (x % per + 1);
             d[(size_t)x * dx] = (uint8_t)(((s[x / per] >> shift) & mask) * mul);
         }
@@ -97,6 +104,15 @@ static int pixel_size(int depth, int color) {
     return color == 3 ? 1 : 4;
 }
 
+/* Gives back the memory of a big buffer's part that has been read for the last time. Its owner frees the rest. */
+enum { SPENT = 4 << 20 };
+static void spent(const uint8_t *from, const uint8_t *to) {
+#ifdef MADV_DONTNEED
+    const uintptr_t page = 1 << 16, a = ((uintptr_t)from + page - 1) & ~(page - 1), b = (uintptr_t)to & ~(page - 1);
+    if (b > a) madvise((void *)a, b - a, MADV_DONTNEED);
+#endif
+}
+
 int32_t bp_host_rows(uint64_t ctx, uint32_t x0, uint32_t y0, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h,
                      uint64_t row_bytes, const uint8_t *raw, size_t n) {
     struct call *c = (struct call *)(uintptr_t)ctx;
@@ -107,7 +123,11 @@ int32_t bp_host_rows(uint64_t ctx, uint32_t x0, uint32_t y0, uint32_t dx, uint32
     if ((uint64_t)y0 + (uint64_t)(h - 1) * dy >= (uint64_t)c->h) return -1;
     if (row_bytes != ((uint64_t)w * channels * c->depth + 7) / 8 || n / (row_bytes + 1) < h) return -1;
     const size_t ps = (size_t)pixel_size(c->depth, c->color);
+    const uint8_t *kept = raw; /* an interlaced picture comes in several calls, so there the parts next to each other stay whole */
+    const int last = (uint64_t)(row_bytes + 1) * h >= SPENT && dx == 1 && dy == 1;
     for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *now = raw + (size_t)y * (row_bytes + 1);
+        if (last && now - kept >= SPENT) { spent(kept, now); kept = now; }
         uint8_t *d = c->px + ((y0 + (size_t)y * dy) * (size_t)c->w + x0) * ps;
         if (!put_row(c, d, dx, raw + (size_t)y * (row_bytes + 1) + 1, (int)w)) return -1;
     }

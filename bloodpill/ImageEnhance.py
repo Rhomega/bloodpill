@@ -1,5 +1,6 @@
 """Color, contrast and brightness, by a factor: 1 leaves the image as it is."""
-from . import Image, _pillow
+from . import Image
+from .ImageFilter import SMOOTH
 from .ImageStat import Stat
 
 
@@ -33,10 +34,7 @@ class Brightness(_Enhance):
         self.degenerate = _keep_alpha(image, Image.new(image.mode, image.size, 0))
 
 
-class Sharpness:
+class Sharpness(_Enhance):
     def __init__(self, image):
         self.image = image
-
-    def enhance(self, factor):
-        P = _pillow.module("ImageEnhance", "ImageEnhance.Sharpness")
-        return _pillow.from_pillow(P.Sharpness(_pillow.to_pillow(self.image)).enhance(factor))
+        self.degenerate = _keep_alpha(image, image.filter(SMOOTH))

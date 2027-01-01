@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import array
 import math
-import struct
 
 from . import Image, ImageColor, ImageFont, _pillow
 from . import _native as N
@@ -33,105 +32,14 @@ def _box(xy):
     return v
 
 
-_BOTH, _EITHER = 0, 1
-
-
-def _single(v):
-    return struct.unpack("f", struct.pack("f", v))[0]
-
-
 def _nearest(v):
     return math.floor(v + 0.5) if v >= 0 else math.ceil(v - 0.5)
-
-
-def _angles(a, b):
-    """Two angles as Pillow brings them in order: 0 <= a < 360 and a <= b <= a + 360. It works in 32 bits, which decides some pixels."""
-    a, b = _single(a), _single(b)
-    if _single(b - a) >= 360:
-        return 0.0, 360.0
-    a = _single(math.fmod(360 - math.fmod(-a, 360) if a < 0 else a, 360))
-    return a, _single(a + math.fmod(360 - math.fmod(_single(a - b), 360) if b < a else _single(b - a), 360))
-
-
-def _tree(node):
-    """Lines (a, b, c) that keep a * x + b * y + c >= 0, joined by (_BOTH or _EITHER, left, right), in the form bp_draw reads."""
-    out = []
-
-    def add(n):
-        at = len(out)
-        out.append(None)
-        if len(n) == 3 and type(n[1]) is tuple:
-            out[at] = struct.pack("=3i3d", n[0], add(n[1]), add(n[2]), 0, 0, 0)
-        else:
-            out[at] = struct.pack("=3i3d", 2, 0, 0, *n)
-        return at
-
-    if node:
-        add(node)
-    return array.array("i", b"".join(out)).tolist()
-
-
-def _flip(n):
-    """The same lines with x and y swapped."""
-    if not n:
-        return n
-    return (n[0], _flip(n[1]), _flip(n[2])) if type(n[1]) is tuple else (n[1], n[0], n[2])
-
-
-def _ends(a, b, *angles):
-    return [v for t in angles for v in (a * math.cos(t * math.pi / 180), b * math.sin(t * math.pi / 180))]
-
-
-def _arc_lines(a, b, s, e):
-    if a < b:
-        return _flip(_arc_lines(b, a, _single(90 - e), _single(90 - s)))
-    s, e = _angles(s, e)
-    if e == _single(s + 360):
-        return None
-    sin, cos, pi = math.sin, math.cos, math.pi
-    left = (-a * sin(s * pi / 180), b * cos(s * pi / 180), (a * a - b * b) * sin(s * pi / 90) / 2)
-    right = (a * sin(e * pi / 180), -b * cos(e * pi / 180), (b * b - a * a) * sin(e * pi / 90) / 2)
-    how = _BOTH if _single(e - s) < 180 else _EITHER
-    if math.fmod(s, 180) == 0 or math.fmod(e, 180) == 0:
-        return how, left, right
-    if (int(s / 180) + int(e / 180)) % 2:
-        return _EITHER, (_BOTH, (0, 1 - int(s / 180) % 2 * 2, 0), left), (_BOTH, (0, 1 - int(e / 180) % 2 * 2, 0), right)
-    return how, (how, left, right), (0, 1 if e < 180 or e > 540 else -1, 0)
-
-
-def _arc(a, b, s, e):
-    return _tree(_arc_lines(a, b, s, e))
-
-
-def _chord(a, b, s, e):
-    xl, yl, xr, yr = _ends(a, b, s, e)
-    return _tree((yr - yl, xl - xr, -((yr - yl) * xl + (xl - xr) * yl)))
-
-
-def _chord_line(a, b, width, s, e):
-    xl, yl, xr, yr = _ends(a, b, s, e)
-    p, q = yr - yl, xl - xr
-    c = -(p * xl + q * yl)
-    return _tree((_BOTH, (p, q, c), (-p, -q, 2 * width * math.sqrt(p * p + q * q) - c)))
-
-
-def _side(a, b, width, s):
-    x, y = _ends(a, b, s)
-    c = width * math.sqrt(y * y + x * x)
-    return _tree((_BOTH, (_BOTH, (-y, x, c), (y, -x, c)), (x, y, 0)))
-
-
-def _pie(a, b, s, e):
-    xl, yl, xr, yr = _ends(a, b, s, e)
-    d = _single(e - s)
-    n = (_BOTH if d < 180 else _EITHER, (-yl, xl, 0), (yr, -xr, 0))
-    return _tree((_BOTH, n, ((xl + xr) / 2, (yl + yr) / 2, 0)) if d < 90 else n)
 
 
 class ImageDraw:
     font = None
     def __init__(self, im, mode=None):
-        im.load()
+        im._own()
         mode = mode or im.mode
         blend = mode == "RGBA" and im.mode == "RGB"
         if mode != im.mode and not blend:
@@ -140,7 +48,7 @@ class ImageDraw:
             raise _pillow.NeedsPillow("Drawing on 16-bit images")
         self._image, self.im, self.mode, self._blend = im, im, mode, blend
         self.palette = im.palette
-        self.ink, self.fill = 0xFFFFFFFF if im.mode not in ("1", "L", "P") else 255, False
+        self.ink, self.fill = 0xFFFFFFFF if im.mode not in ("1", "L", "P") else 0, False
         self._kind = 5 if blend else {"L": 1, "RGB": 3, "RGBA": 4}.get(im.mode, 0)
         self.fontmode = "1" if mode in ("1", "P") else "L"
 
@@ -171,8 +79,8 @@ class ImageDraw:
         w, h = im.size
         if not w or not h:
             return
-        pts = array.array("i", [int(v) for v in xy])
-        if not N.draw(im._pixels, w, h, Image._SIZES[im._mode], op, ink, self._blend and on is None, int(width), pts, array.array("i", clip)):
+        pts = xy if type(xy) is bytearray else array.array("i", [int(v) for v in xy])
+        if not N.draw(im._pixels, w, h, Image._SIZES[im._mode], op, ink, self._blend and on is None, int(width), pts, clip and array.array("i", clip)):
             raise ValueError("cannot draw this shape")
 
     def _pass(self, method, *a, **k):
@@ -190,14 +98,14 @@ class ImageDraw:
 
     # ---- shapes ----
 
-    def _quick(self, op, xy, fill, outline, width, radius=0):
+    def _quick(self, op, xy, fill, outline, width, radius=0, *angles):
         """Draws from plain numbers and colors in one step; False, with nothing drawn, when it meets anything else."""
         if type(fill) is str:
             fill = ImageColor.getcolor(fill, self.mode)
         if type(outline) is str:
             outline = ImageColor.getcolor(outline, self.mode)
         im = self._image
-        return self._kind and N.shape(im._pixels, im._size, self._kind, op, xy, fill, outline, width, radius)
+        return self._kind and N.shape(im._pixels, im._size, self._kind, op, xy, fill, outline, width, radius, *angles)
 
     def line(self, xy, fill=None, width=1, joint=None):
         if joint is None and self._quick(1, xy, fill, None, width):
@@ -229,12 +137,23 @@ class ImageDraw:
                     self.line([edge(t + side), tuple(at), edge(u + side)], fill, width=3)
 
     def point(self, xy, fill=None):
+        if type(fill) is str:
+            fill = ImageColor.getcolor(fill, self.mode)
+        im = self._image
+        if self._kind and N.shape(im._pixels, im._size, self._kind, 0, xy, fill, None, 1, 0):
+            return
         ink = self._getink(fill)[0]
         if ink is not None:
-            self._draw(0, _flat(xy), ink)
+            self._draw(0, N.flat(xy) or _flat(xy), ink)
 
     def rectangle(self, xy, fill=None, outline=None, width=1):
-        if self._quick(2, xy, fill, outline, width):
+        # The commonest shape, so _quick() written out.
+        if type(fill) is str:
+            fill = ImageColor.getcolor(fill, self.mode)
+        if type(outline) is str:
+            outline = ImageColor.getcolor(outline, self.mode)
+        im = self._image
+        if self._kind and N.shape(im._pixels, im._size, self._kind, 2, xy, fill, outline, width, 0):
             return
         ink, inside = self._edge(outline, fill)
         v = _box(xy)
@@ -291,27 +210,32 @@ class ImageDraw:
     def _part(self, kind, v, start, end, ink, width=1, fill=False):
         """An arc, a chord or a pie slice, cut out of an ellipse by the same lines as in Pillow."""
         x0, y0, x1, y1 = v = [int(a) for a in v]
-        start, end = _angles(start, end)
-        if end == _single(start + 360):
+
+        def cut(what):
+            return N.cut(what, x0, y0, x1, y1, start, end, width)
+        last = cut({"arc": 0, "chord": 1, "pie": 4}[kind])
+        if last is True:
             return self._draw(6 if fill else 7, v, ink, width)
-        if start == end:
+        if last is None:
             return None
         a, b = x1 - x0, y1 - y0
         whole = a + b + 1
         if kind == "arc":
-            return self._draw(9, v + _arc(a, b, start, end), ink, width)
+            return self._draw(9, last, ink, width)
         if kind == "chord":
             if not fill:
-                self._draw(9, v + _chord_line(a, b, width, start, end), ink, whole)
-            return self._draw(9, v + _chord(a, b, start, end), ink, whole if fill else width)
+                self._draw(9, cut(2), ink, whole)
+            return self._draw(9, last, ink, whole if fill else width)
         if not fill:
-            for t in (start, end):
-                self._draw(9, v + _side(a, b, width, t), ink, whole)
+            self._draw(9, cut(3), ink, whole)
+            self._draw(9, cut(5), ink, whole)
             x, y = _nearest((x0 + x1 - width) / 2), _nearest((y0 + y1 - width) / 2)
             self._draw(6, (x, y, x + width - 1, y + width - 1), ink)
-        return self._draw(9, v + _pie(a, b, start, end), ink, a + b if fill else width)
+        return self._draw(9, last, ink, a + b if fill else width)
 
     def arc(self, xy, start, end, fill=None, width=1):
+        if self._quick(11, xy, fill, None, width, 0, start, end):
+            return
         ink = self._getink(fill)[0]
         if ink is not None and width != 0:
             self._part("arc", _box(xy), start, end, ink, width)
@@ -325,10 +249,12 @@ class ImageDraw:
             self._part(kind, v, start, end, ink, width)
 
     def chord(self, xy, start, end, fill=None, outline=None, width=1):
-        self._closed("chord", xy, start, end, fill, outline, width)
+        if not self._quick(12, xy, fill, outline, width, 0, start, end):
+            self._closed("chord", xy, start, end, fill, outline, width)
 
     def pieslice(self, xy, start, end, fill=None, outline=None, width=1):
-        self._closed("pie", xy, start, end, fill, outline, width)
+        if not self._quick(15, xy, fill, outline, width, 0, start, end):
+            self._closed("pie", xy, start, end, fill, outline, width)
 
     def rounded_rectangle(self, xy, radius=0, fill=None, outline=None, width=1, *, corners=None):
         if corners is None and self._quick(10, xy, fill, outline, width, radius):

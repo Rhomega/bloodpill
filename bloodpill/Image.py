@@ -1,16 +1,19 @@
 """Images. The commands and their meaning are Pillow's; the work is done in Blood."""
 from __future__ import annotations
 
+import functools
 import builtins
 import io
 import math
 import os
 import struct
 import sys
+import threading
 import warnings
 from collections.abc import MutableMapping
 from enum import IntEnum
 
+from . import ImageColor
 from . import _formats as F
 from . import _native as N
 from . import _pillow
@@ -23,7 +26,20 @@ if not N.cpu_ok():
 _SIZES = {"1": 1, "L": 1, "P": 1, "I;16": 2, "LA": 4, "RGB": 4, "RGBA": 4, "HSV": 4}
 _BANDS = {"1": ("1",), "L": ("L",), "P": ("P",), "I;16": ("I",), "LA": ("L", "A"), "RGB": ("R", "G", "B"), "RGBA": ("R", "G", "B", "A"), "HSV": ("H", "S", "V")}
 _PACKED = {"L": 1, "P": 1, "I;16": 2, "LA": 2, "RGB": 3, "RGBA": 4, "HSV": 3}
+#: How a pixel reads, for the functions that take single ones: PX_... in native.c.
+_KINDS = {"": 0, "L": 0, "P": 0, "1": 1, "I;16": 2, "LA": 3, "RGB": 4, "HSV": 4, "RGBA": 5}
+#: How N.resize takes the modes that aren't four values each.
+_WEIGHED = {"L": 1, "RGB": 3, "HSV": 3}
+_FILTERS = frozenset(range(6))
+#: The bits of a pixel that getbbox() looks at.
+_SEEN = {"1": 0xFF, "L": 0xFF, "P": 0xFF, "RGB": 0xFFFFFF, "HSV": 0xFFFFFF, "LA": 0xFF000000, "RGBA": 0xFF000000}
+#: The modes that N.shape draws on, by the names it has for them.
+_BITS = b"\0" + b"\xff" * 255
+_DRAWN = {"L": 1, "RGB": 3, "RGBA": 4}
 _THREE = ("RGB", "HSV")  # three bytes that count, and a fourth that is always 255
+
+_color = ImageColor.getcolor
+_SEED = int.from_bytes(os.urandom(8), "little")  # see bp_colors
 
 MAX_IMAGE_PIXELS = int(1024 * 1024 * 1024 // 4 // 3)
 
@@ -102,6 +118,9 @@ def getmodebase(mode):
     return "L" if mode in ("1", "L", "LA", "I;16") else "RGB"
 
 
+SAME, DOWN = bytes(range(256)), bytes(range(255, -1, -1))  # lookup tables for point()
+
+
 class _Colors:
     """An image's palette: `palette` is its bytes, `mode` how to read them."""
 
@@ -126,23 +145,6 @@ class _Colors:
         return _Colors(self.mode, self.palette)
 
 
-class _Pixels:
-    """What `load()` returns: pixels by [x, y]."""
-
-    __slots__ = ("_im", "size")
-
-    def __init__(self, im):
-        self._im, self.size = im, im.size
-
-    def __getitem__(self, xy):
-        return self._im.getpixel(xy)
-
-    def __setitem__(self, xy, color):
-        self._im.putpixel(xy, color)
-
-    getpixel, putpixel = __getitem__, __setitem__
-
-
 class _Ours:
     """Marks this package's images, whatever `isinstance(x, Image.Image)` also lets in."""
 
@@ -162,6 +164,9 @@ class Image(_Ours, metaclass=_Kind):
     format_description = None
     is_animated = False
     n_frames = 1
+    _head = None  # what is still to be read, for a picture from a file
+    _lent = False  # whether pixels that nobody may change came from a file, and not from the program: then a change gets a copy, without a word
+    _mark = None  # how its pixels read, in one byte that load()'s answer keeps too
 
     def __init__(self):
         self._mode, self._size, self._pixels = "", (0, 0), bytearray()
@@ -211,9 +216,21 @@ class Image(_Ours, metaclass=_Kind):
             out._palette, out._alphas = self._palette, self._alphas
         return out
 
+    def _own(self):
+        """Gets the pixels ready to be changed. Those of a program's own array are copied first, so that the array stays as it is."""
+        self.load()
+        if self.readonly:
+            self._pixels, self.readonly = N.same(self._pixels), 0
+
+    def _mine(self):
+        """For load()'s answer, before it writes: pixels borrowed from a file become the image's own."""
+        if self._lent:
+            self._own()
+
     def _become(self, other):
         self.load()
-        self._mode, self._size, self._pixels = other._mode, other._size, other._pixels
+        self.readonly, self._lent = 0, False
+        self._mode, self._size, self._pixels, self._mark = other._mode, other._size, other._pixels, None
         self._palette, self._alphas = other._palette, other._alphas
 
     def _pass(self, method, *a, _why=None, **k):
@@ -221,13 +238,6 @@ class Image(_Ours, metaclass=_Kind):
         P = _pillow.module("Image", _why or f"Image.{method}")
         f = getattr(P.Image, method)
         return _pillow.from_pillow(f(_pillow.to_pillow(self), *map(_pillow.to_pillow, a), **{x: _pillow.to_pillow(y) for x, y in k.items()}))
-
-    def __getattr__(self, name):
-        if name.startswith("_") or name in ("text", "quantization", "layer", "layers", "filename", "fp", "encoderinfo"):
-            raise AttributeError(name)
-        if name in ("effect_spread", "getprojection", "remap_palette", "toqimage", "toqpixmap", "getxmp", "tobitmap", "show"):
-            return lambda *a, **k: self._pass(name, *a, **k)
-        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
 
     def __enter__(self):
         return self
@@ -277,7 +287,11 @@ class Image(_Ours, metaclass=_Kind):
         return self.copy()
 
     def load(self):
-        return _Pixels(self)
+        """The pixels, to read and write by [x, y]."""
+        mark, kind = self._mark, _KINDS[self._mode]
+        if mark is None or mark[0] != kind:
+            mark = self._mark = bytearray((kind,))
+        return N.pixel_access(self, self._pixels, *self._size, mark)
 
     def verify(self):
         pass
@@ -331,15 +345,14 @@ class Image(_Ours, metaclass=_Kind):
         if (m, raw) in (("RGB", "RGBA"), ("RGB", "RGBX")):
             return bytes(px)
         if (m == "RGB" and raw == "BGRX") or (m == "RGBA" and raw == "BGRA"):
-            out = bytearray(px)
-            out[0::4], out[2::4] = px[2::4], px[0::4]
-            return bytes(out)
+            return bytes(N.convert(px, w, 31, b"", len(px)))
         if m == "1" and raw == "L":
             return bytes(px)
         return self._pass("tobytes", encoder_name, *args)
 
     def frombytes(self, data, decoder_name="raw", *args):
-        self._become(frombytes(self.mode, self.size, data, decoder_name, *args))
+        self._own()
+        self._pixels[:] = frombytes(self.mode, self.size, data, decoder_name, *args)._pixels
 
     def getdata(self, band=None):
         if band is not None:
@@ -347,37 +360,42 @@ class Image(_Ours, metaclass=_Kind):
         self.load()
         if self._mode in ("L", "P", "1"):
             return list(self._pixels)
-        b = self.tobytes()
         if self._mode == "I;16":
-            return list(memoryview(b).cast("H"))
-        return list(zip(*[iter(b)] * len(self.getbands())))
+            return list(memoryview(self._pixels).cast("H"))
+        return N.tuples(self._pixels, _KINDS[self._mode])
 
     def get_flattened_data(self, band=None):
         return tuple(self.getdata(band))
 
     def putdata(self, data, scale=1.0, offset=0.0):
-        self.load()
+        self._own()
         data = data if isinstance(data, (list, tuple, bytes, bytearray)) else list(data)
         n = self.width * self.height
         if len(data) > n:
             raise TypeError("too many data entries")
         k = _SIZES[self._mode]
+        done = N.put_tuples(self._pixels, _KINDS[self._mode], data) if type(data) in (list, tuple) and scale == 1 and not offset else 0
+        if done == len(data):
+            return
         if k == 1:
             if isinstance(data, (bytes, bytearray)) and scale == 1 and not offset:
                 self._pixels[:len(data)] = data
             else:
                 self._pixels[:len(data)] = bytes(_clip(v * scale + offset) for v in data)
             if self._mode == "1":
-                self._pixels[:] = self._pixels.translate(b"\0" + b"\xff" * 255)
+                self._pixels[:] = self._pixels.translate(_BITS)
         else:
             self._pixels[:len(data) * k] = b"".join(struct.pack("<I", self._ink(v)) if k == 4 else struct.pack("<H", v) for v in data)
 
     def _ink(self, color):
         """A color as this image's bytes, in one number."""
         m = self._mode
-        if isinstance(color, str):
-            from . import ImageColor
-            color = ImageColor.getcolor(color, m)
+        if type(color) is str or isinstance(color, str):
+            color = _color(color, m)
+        if m in _DRAWN:
+            ink = N.ink(color, _DRAWN[m])
+            if ink is not None:
+                return ink
         if isinstance(color, (tuple, list)) or hasattr(color, "__len__"):
             color = tuple(int(v) for v in color)
         elif not isinstance(color, int):
@@ -446,20 +464,17 @@ class Image(_Ours, metaclass=_Kind):
         return y * w + x
 
     def getpixel(self, xy):
-        self.load()
-        i, m, p = self._at(xy), self._mode, self._pixels
-        if m in _THREE:
-            return tuple(p[i * 4:i * 4 + 3])
-        if m == "RGBA":
-            return tuple(p[i * 4:i * 4 + 4])
-        if m == "LA":
-            return p[i * 4], p[i * 4 + 3]
-        if m == "I;16":
-            return p[i * 2] | p[i * 2 + 1] << 8
-        return p[i]
+        if self._head is not None:
+            self.load()
+        return N.pixel(self._pixels, self._size, _KINDS[self._mode], xy)
 
     def putpixel(self, xy, value):
-        self.load()
+        if self._head is not None or self.readonly:
+            self._own()
+        self.load()[xy] = value
+
+    def _put(self, xy, value):
+        """One pixel, in any of the ways to write a color."""
         i, k = self._at(xy), _SIZES[self._mode]
         self._pixels[i * k:i * k + k] = self._ink(value).to_bytes(4, "little")[:k]
 
@@ -514,11 +529,7 @@ class Image(_Ours, metaclass=_Kind):
 
     def _table(self, alphas=None):
         """The palette as 256 four-byte colors. Numbers beyond it are black."""
-        p = bytes(self._palette or b"").ljust(768, b"\0")
-        t = bytearray(1024)
-        t[0::4], t[1::4], t[2::4] = p[0::3], p[1::3], p[2::3]
-        t[3::4] = (alphas or b"").ljust(256, b"\xff")
-        return bytes(t)
+        return N.table(self._palette or b"", alphas or None)
 
     # ---- converting ----
 
@@ -573,7 +584,12 @@ class Image(_Ours, metaclass=_Kind):
                 if m == "P" and mode in ("L", "RGB"):
                     warnings.warn("Palette images with Transparency expressed in bytes should be converted to RGBA images")
                 del out.info["transparency"]
-        if m == "P":
+        if m == "P" and (mode == "L" or mode == "LA") and self._pixels:
+            if mode == "L":
+                out._pixels = self._conv(12, 1, _grays(self._palette or b"", None))
+            else:
+                out._pixels = self._conv(2, 4, _grays(self._palette or b"", self._see_through(t) if t is not None else self._alphas or b""))
+        elif m == "P":
             four = self._conv(2, 4, self._table(self._see_through(t) if t is not None and mode in ("LA", "RGBA") else self._alphas if mode in ("LA", "RGBA") else None))
             if mode in ("RGB", "RGBA"):
                 out._pixels = four
@@ -647,7 +663,7 @@ class Image(_Ours, metaclass=_Kind):
             lut = bytearray(b"\xff" * 256)
             if key < 256:
                 lut[key] = 0
-            alpha = self._pixels.translate(bytes(lut))
+            alpha = bytes(self._pixels).translate(lut)
         out._pixels = N.convert(out._pixels, out.width, 23, alpha, len(out._pixels)) if alpha else out._pixels
         return out
 
@@ -670,17 +686,72 @@ class Image(_Ours, metaclass=_Kind):
         return self._new(self._mode, (w, h), N.convert(bytearray(w * h * k), w, 3, b"", w * h * 4) if self._mode in _THREE and w and h else bytearray(w * h * k))
 
     def paste(self, im, box=None, mask=None):
-        if mask is None and isinstance(im, _Ours) and (box is None or type(box) is tuple and len(box) == 2 and type(box[0]) is type(box[1]) is int):
-            # The usual call, a picture at a place: straight to the copy, since on a small one the checks below would take longer.
-            self.load()
-            im.load()
-            if im._mode == self._mode:
-                (x, y), (w, h), (mw, mh) = box or (0, 0), self._size, im._size
-                a, b = x if x > 0 else 0, y if y > 0 else 0
-                c, d = x + mw if x + mw < w else w, y + mh if y + mh < h else h
-                if c > a and d > b:
-                    N.paste(self._pixels, w, a, b, im._pixels, mw, a - x, b - y, b"", 0, a - x, b - y, c - a, d - b, _SIZES[self._mode], 0, 0)
-                return
+        # The usual calls go straight to the work, since on a small picture the checks further down would take longer than that.
+        if self._head is not None or self.readonly:
+            self._own()
+        x = y = 0
+        w = None
+        if box is not None:
+            if type(box) is not tuple:
+                x = None
+            elif len(box) == 2:
+                x, y = box
+            elif len(box) == 4:
+                x, y, w, h = box
+                if type(x) is type(y) is type(w) is type(h) is int:
+                    w -= x
+                    h -= y
+            else:
+                x = None
+        if type(x) is type(y) is int and (w is None or type(w) is int):
+            mode = self._mode
+            if isinstance(im, _Ours):
+                how, ink, through, px = -1, 0, b"", im._buf
+                mw, mh = im._size
+                if w is None or w == mw and h == mh:
+                    if mask is None:
+                        if im._mode == mode:
+                            how = 0
+                    elif im is self or mask is self:
+                        pass
+                    elif mask is im:
+                        if im._mode == "RGBA" and (mode == "RGB" or mode == "RGBA"):
+                            how, through = 2, px
+                        elif im._mode == mode and (mode == "L" or mode == "1"):
+                            how, through = 1, px
+                            if mode == "RGB":
+                                ink = 0xFF000000  # the picture's alpha counts only as the mask
+                    elif im._mode == mode and isinstance(mask, _Ours):
+                        through = mask._buf
+                        if mask._size == (mw, mh) and (mask._mode == "L" or mask._mode == "1"):
+                            how = 1
+                if how >= 0:
+                    w, h = self._size
+                    a, b = x if x > 0 else 0, y if y > 0 else 0
+                    c, d = x + mw if x + mw < w else w, y + mh if y + mh < h else h
+                    if c > a and d > b:
+                        N.paste(self._pixels, w, a, b, px, mw, a - x, b - y, through, mw, a - x, b - y, c - a, d - b, _SIZES[mode], how, ink)
+                        if how and mode == "1":
+                            self._pixels[:] = self._pixels.translate(_BITS)
+                    return
+            elif mask is None:
+                # A box in one plain color, with its far edges counted in.
+                if w is not None and w > 0 and h > 0 and mode in _DRAWN:
+                    if type(im) is str:
+                        im = _color(im, mode)
+                    if N.shape(self._pixels, self._size, _DRAWN[mode], 2, (x, y, x + w - 1, y + h - 1), im, None, 1, 0):
+                        return
+            elif isinstance(mask, _Ours) and mask is not self and mode != "1" and type(im) in (tuple, int, str):
+                through = mask._buf
+                mw, mh = mask._size
+                if (w is None or w == mw and h == mh) and (mask._mode == "L" or mask._mode == "1"):
+                    ink = self._ink(im)
+                    w, h = self._size
+                    a, b = x if x > 0 else 0, y if y > 0 else 0
+                    c, d = x + mw if x + mw < w else w, y + mh if y + mh < h else h
+                    if c > a and d > b:
+                        N.paste(self._pixels, w, a, b, b"", 0, 0, 0, through, mw, a - x, b - y, c - a, d - b, _SIZES[mode], 5 if mode == "RGBA" or mode == "LA" else 3, ink)
+                    return
         if isinstance(box, _Ours):
             if mask is not None:
                 raise ValueError("If using second argument as mask, third argument must be None")
@@ -693,14 +764,17 @@ class Image(_Ours, metaclass=_Kind):
                 raise ValueError("cannot determine region size; use 4-item box")
             box += (box[0] + ref.width, box[1] + ref.height)
         x0, y0, x1, y1 = (int(v) for v in box)
-        self.load()
+        self._own()
         ink, src, sw, k = 0, b"", 0, _SIZES[self._mode]
         w, h = x1 - x0, y1 - y0
         if isinstance(im, _Ours):
             im.load()
             if im._mode != self._mode:
                 if self._mode == "RGB" and im._mode in ("RGBA", "LA"):
-                    im = im._new("RGB", im._size, im._conv(3, 4))
+                    if mask is None:
+                        im = im._new("RGB", im._size, im._conv(3, 4))
+                    else:
+                        ink = 0xFF000000  # the picture's own alpha doesn't count
                 else:
                     im = im.convert(self._mode)
             if im.size != (w, h):
@@ -729,7 +803,7 @@ class Image(_Ours, metaclass=_Kind):
                 ink = _clip(v) if isinstance(v, int) else ink
             N.paste(self._pixels, self.width, a, b, src, sw, a - x0, b - y0, mk, mw, a - x0, b - y0, c - a, d - b, k, mode, ink)
             if shades:
-                self._pixels[:] = self._pixels.translate(b"\0" + b"\xff" * 255)
+                self._pixels[:] = self._pixels.translate(_BITS)
 
     def alpha_composite(self, im, dest=(0, 0), source=(0, 0)):
         if not isinstance(source, (list, tuple)):
@@ -748,7 +822,14 @@ class Image(_Ours, metaclass=_Kind):
         self.paste(alpha_composite(self if box == (0, 0, *self.size) else self.crop(box), over), box)
 
     def split(self):
-        return (self.copy(),) if len(self.getbands()) == 1 else tuple(self.getchannel(i) for i in range(len(self.getbands())))
+        self.load()
+        k = len(self.getbands())
+        if k == 1:
+            return (self.copy(),)
+        out = tuple(self._new("L", self._size, px) for px in (N.split(self._pixels, k) if k > 2 else (self._conv(10, 1), self._conv(11, 1))))
+        for im in out:
+            im.info.pop("transparency", None)
+        return out
 
     def getchannel(self, channel):
         self.load()
@@ -767,15 +848,20 @@ class Image(_Ours, metaclass=_Kind):
         return out
 
     def putalpha(self, alpha):
-        self.load()
+        self._own()
         if self._mode == "HSV":
             raise ValueError("illegal image mode")
         if self._mode not in ("LA", "RGBA"):
-            keep = self.info
-            plain = self.copy()
-            plain.info.pop("transparency", None)
-            self._become(plain.convert("RGBA" if self._mode in ("RGB", "P") else "LA"))
-            self.info = keep
+            if self._mode == "RGB":
+                self._mode = "RGBA"
+                if self._mark:
+                    self._mark[0] = _KINDS["RGBA"]  # what load() returned goes on with four values
+            else:
+                keep = self.info
+                plain = self.copy()
+                plain.info.pop("transparency", None)
+                self._become(plain.convert("RGBA" if self._mode == "P" else "LA"))
+                self.info = keep
         if isinstance(alpha, _Ours):
             if alpha.mode not in ("1", "L"):
                 raise ValueError("illegal image mode")
@@ -783,9 +869,8 @@ class Image(_Ours, metaclass=_Kind):
                 raise ValueError("images do not match")
             a = alpha.im._pixels
         else:
-            a = bytes([_clip(alpha)]) * (self.width * self.height)
-        if a:
-            self._pixels = N.convert(self._pixels, self.width, 23, a, len(self._pixels))
+            a = bytes((_clip(alpha),))
+        N.set_alpha(self._pixels, a)
 
     def point(self, lut, mode=None):
         self.load()
@@ -798,19 +883,39 @@ class Image(_Ours, metaclass=_Kind):
             lut = [lut(i) for i in range(256)] * k
         if len(lut) != 256 * k:
             raise ValueError("wrong number of lut entries")
-        t = bytes(_clip(round(v)) for v in lut)
+        try:
+            t = bytes(lut)  # whole numbers from 0 to 255, as they mostly are
+        except (TypeError, ValueError):
+            t = bytes(_clip(round(v)) for v in lut)
         if k == 1:
             out = self._new(mode or self._mode, self._size, self._conv(12, 1, t))
             return out
         if mode not in (None, self._mode):
             raise ValueError("point operation not supported for this mode")
-        same = bytes(range(256))
-        t = t + same if k == 3 else t[:256] * 3 + t[256:] if k == 2 else t
+        t = t + SAME if k == 3 else t[:256] * 3 + t[256:] if k == 2 else t
         return self._new(self._mode, self._size, self._conv(13, 4, t))
 
     # ---- resizing and turning ----
 
     def resize(self, size, resample=None, box=None, reducing_gap=None):
+        if reducing_gap is None and (box is None or type(box) is tuple and len(box) == 4) and type(size) is tuple and len(size) == 2 and type(size[0]) is type(size[1]) is int and size[0] > 0 and size[1] > 0:
+            # The usual call, with nothing in it to look into.
+            how = 3 if resample is None else resample
+            px = self._buf
+            (w, h), m = self._size, self._mode
+            if box is not None:
+                x0, y0, x1, y1 = box
+                if how and m in _KINDS and m != "1" and m != "P" and m != "I;16" and size != self._size and 0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h and how in _FILTERS and px:
+                    px = N.resize(px, w, h, *size, how, _WEIGHED.get(m, 4), box)
+                    if px is not None:
+                        return self._new(m, size, px)
+            elif px and how in _FILTERS and m != "I;16" and size != self._size:
+                if how == 0 or m == "1" or m == "P":
+                    px = N.affine(px, w, h, *size, _SIZES[m], (w / size[0], 0, 0, 0, h / size[1], 0), 0, 0)
+                else:
+                    px = N.resize(px, w, h, *size, how, _WEIGHED.get(m, 4))
+                if px is not None:
+                    return self._new(m, size, px)
         resample = Resampling.BICUBIC if resample is None else resample
         if resample not in (0, 1, 2, 3, 4, 5):
             raise ValueError(f"Unknown resampling filter ({resample}). Use Image.Resampling.NEAREST (0), Image.Resampling.LANCZOS (1), Image.Resampling.BILINEAR (2), "
@@ -825,12 +930,14 @@ class Image(_Ours, metaclass=_Kind):
             if isinstance(dw, float) or isinstance(dh, float):
                 raise TypeError("'float' object cannot be interpreted as an integer")
             dw, dh = size = (int(dw), int(dh))
-        if dw < 0 or dh < 0:
-            raise ValueError("height and width must be >= 0")
-        if not dw or not dh:
-            return self._new(self._mode, size, bytearray())
         whole = (0, 0, *self._size)
         box = whole if box is None else tuple(box)
+        if size == self._size and box == whole:
+            return self.copy()
+        if dw <= 0 or dh <= 0:
+            raise ValueError("height and width must be > 0")
+        if not self._pixels:
+            return self._new(self._mode, size, new(self._mode, size)._pixels)
         if len(box) != 4:
             raise ValueError("box must be a sequence of length 4")
         if box[0] < 0 or box[1] < 0:
@@ -839,8 +946,6 @@ class Image(_Ours, metaclass=_Kind):
             raise ValueError("box can't exceed original image size")
         if box[2] - box[0] < 0 or box[3] - box[1] < 0:
             raise ValueError("box can't be empty")
-        if size == self._size and box == whole:
-            return self.copy()
         m = self._mode
         if resample == 0 or m in ("1", "P"):
             f = F.single  # Pillow keeps a box in 32-bit numbers
@@ -908,7 +1013,8 @@ class Image(_Ours, metaclass=_Kind):
             box = got and got[1]
         if (x, y) != self.size:
             self._become(self.resize((x, y), resample, box, reducing_gap))
-        self.readonly = 0
+        else:
+            self._own()
 
     def filter(self, filter):
         from . import ImageFilter
@@ -991,8 +1097,8 @@ class Image(_Ours, metaclass=_Kind):
     # ---- counting ----
 
     def histogram(self, mask=None, extrema=None):
-        self.load()
-        if self._mode == "I;16":
+        px, m = self._buf, self._mode
+        if m == "I;16":
             return self._pass("histogram", mask, extrema)
         if mask is not None:
             if mask.size != self.size:
@@ -1000,8 +1106,8 @@ class Image(_Ours, metaclass=_Kind):
             if mask.mode not in ("1", "L"):
                 raise ValueError("bad transparency mask")
             mask = mask.im._pixels
-        c = list(memoryview(N.histogram(self._pixels, _SIZES[self._mode], mask or b"", 3 if self._mode in _THREE else 0)).cast("I"))
-        return c[:256] + c[768:] if self._mode == "LA" else c[:768] if self._mode in _THREE else c
+        k = _SIZES[m]
+        return N.counts(px, k, mask or b"", *((1, 1) if k == 1 else (3, 7) if m in _THREE else (4, 9) if m == "LA" else (4, 15)))
 
     def entropy(self, mask=None, extrema=None):
         c = self.histogram(mask)
@@ -1009,21 +1115,17 @@ class Image(_Ours, metaclass=_Kind):
         return -sum(v / n * math.log2(v / n) for v in c if v)
 
     def getextrema(self):
-        self.load()
-        if self._mode == "I;16":
+        px, m = self._buf, self._mode
+        if m == "I;16":
             v = memoryview(self.tobytes()).cast("H")
             return min(v), max(v)
-        c = N.extrema(self._pixels, _SIZES[self._mode]) if self._pixels else (255,) * 4 + (0,) * 4
-        out = [(c[i], c[i + 4]) for i in {"RGB": (0, 1, 2), "HSV": (0, 1, 2), "LA": (0, 3), "RGBA": (0, 1, 2, 3)}.get(self._mode, (0,))]
-        return out[0] if len(out) == 1 else tuple(out)
+        return N.extrema(px, _SIZES[m], 1 if _SIZES[m] == 1 else 9 if m == "LA" else 7 if m in _THREE else 15)
 
     def getbbox(self, *, alpha_only=True):
-        self.load()
-        m = self._mode
+        px, m = self._buf, self._mode
         if m == "I;16":
             return self._pass("getbbox")
-        bits = 0xFF if _SIZES[m] == 1 else 0xFFFFFF if m in _THREE else 0xFF000000 if alpha_only else 0xFFFFFFFF
-        return N.bbox(self._pixels, self.width, _SIZES[m], bits) if self._pixels else None
+        return N.bbox(px, self._size[0], _SIZES[m], _SEEN[m] if alpha_only or m not in ("LA", "RGBA") else 0xFFFFFFFF) if px else None
 
     def getcolors(self, maxcolors=256):
         from collections import Counter
@@ -1034,11 +1136,12 @@ class Image(_Ours, metaclass=_Kind):
         if self._mode == "I;16":
             c = Counter(self.getdata())
             return [(n, v) for v, n in c.items()] if len(c) <= maxcolors else None
-        c = Counter(memoryview(self._pixels).cast("I"))
-        if len(c) > maxcolors:
+        if not self._pixels:
+            return [] if maxcolors >= 0 else None
+        got = N.colors(self._pixels, max(maxcolors, 0), _SEED)
+        if got is None:
             return None
-        cut = {"RGB": lambda b: tuple(b[:3]), "HSV": lambda b: tuple(b[:3]), "LA": lambda b: (b[0], b[3]), "RGBA": tuple}[self._mode]
-        return [(n, cut(v.to_bytes(4, "little"))) for v, n in c.items()]
+        return list(zip(memoryview(got).cast("I")[1::2].tolist(), N.tuples(got, _KINDS[self._mode])[::2]))
 
     # ---- files ----
 
@@ -1083,6 +1186,10 @@ class Image(_Ours, metaclass=_Kind):
                     raise KeyError(fmt) from None
                 raise
             im = _pillow.to_pillow(self)
+            if fmt == "TIFF" and hasattr(self, "tag_v2"):  # as Pillow, which keeps the resolution of a file that was opened
+                for k, n in ((282, "x_resolution"), (283, "y_resolution"), (296, "resolution_unit")):
+                    if k in self.tag_v2:
+                        params.setdefault(n, self.tag_v2[k])
             params = {k: _pillow.to_pillow(v) for k, v in params.items()}
             if isinstance(params.get("exif"), Exif):
                 params["exif"] = params["exif"].tobytes()
@@ -1091,9 +1198,11 @@ class Image(_Ours, metaclass=_Kind):
             return im.save(fp, format, **params)
         if own:
             with builtins.open(name, "wb") as f:
-                f.write(body)
+                for part in body if type(body) is tuple else (body,):
+                    f.write(part)
         else:
-            fp.write(body)
+            for part in body if type(body) is tuple else (body,):
+                fp.write(part)
             if hasattr(fp, "flush"):
                 fp.flush()
 
@@ -1110,6 +1219,12 @@ _KNOWN = {"TIFF", "ICO", "ICNS", "PDF", "PPM", "TGA", "AVIF", "JPEG2000", "EPS",
 
 
 _OTHER_NAMES = {".tif", ".tiff", ".ico", ".icns", ".pdf", ".ppm", ".pgm", ".tga", ".avif", ".jp2", ".eps", ".mpo", ".qoi", ".pcx", ".dds"}
+
+
+@functools.lru_cache(64)
+def _grays(palette, alphas):
+    """What a palette's 256 colors are in gray; with `alphas`, as LA keeps them."""
+    return bytes(N.convert(N.table(palette, alphas or None), 256, 1 if alphas is None else 17, b"", 256 if alphas is None else 1024))
 
 
 def _clip(v):
@@ -1138,18 +1253,18 @@ def _bomb(w, h, error_only=False):
 class ImageFile(Image):
     """An image from a file. Its pixels are read when first needed."""
 
-    def __init__(self, head=None, filename=""):
+    def __init__(self, head=None, filename="", file=None):
         super().__init__()
-        self._head, self.filename, self._frame = head, filename, 0
+        self._file = file
+        self._head, self.filename, self._frame, self._reading = head, filename, 0, threading.Lock()
         if head:
             self._mode, self._size, self.info, self.format = head.mode, head.size, head.info, head.format
             self._reel = head.extra.get("reel")
-            self._pal_bytes = head.extra.get("palette")
-            for k in ("quantization", "layer", "layers"):
+            for k in ("quantization", "layer", "layers", "tag_v2"):
                 if k in head.extra:
                     setattr(self, k, head.extra[k])
 
-    fp = _reel = None
+    _reel = None
 
     @property
     def n_frames(self):
@@ -1172,47 +1287,57 @@ class ImageFile(Image):
         return self._pixels
 
     def load(self):
-        h = self._head
-        if h is not None:
-            self._head = None
-            try:
-                if self._reel:
-                    with self._reel.lock:
-                        self._mode, self._pixels = h.mode, self._reel.start()
-                else:
-                    self._mode, self._pixels = h.load()
-            except F.Broken as e:
-                self._head = h
-                raise OSError(str(e)) from None
-            except BaseException:
-                self._head = h
-                raise
-            if self._mode == "P":
-                self._palette = self._pal_bytes or b""
-            self._text = h.extra.get("text", {})
-        return _Pixels(self)
+        if self._head is not None:
+            with self._reading:  # threads that come to a new picture together wait for the one that reads it
+                h = self._head
+                if h is not None:
+                    try:
+                        if self._reel:
+                            with self._reel.lock:
+                                mode, px = h.mode, self._reel.start()
+                        else:
+                            mode, px = h.load()
+                    except F.Broken as e:
+                        raise OSError(str(e)) from None
+                    self._mode, self._pixels = mode, px
+                    if type(px) is memoryview:  # the file's own bytes, or Pillow's: copied before they are changed
+                        self.readonly, self._lent = 1, True
+                    if mode == "P":
+                        self._palette = h.extra.get("palette") or b""
+                    self._size = h.extra.get("size", self._size)
+                    self._text = h.extra.get("text", {})
+                    self._head = self._file = None  # last, since it says that the rest is there
+        return Image.load(self)
 
     def draft(self, mode, size):
         """For a JPEG not read yet: takes a half, a quarter or an eighth of its size while decoding, but never less than `size`."""
         h, (w, t) = self._head, self._size
-        if h is None or h.format != "JPEG" or h.shrink != 1 or getattr(self, "_drafted", False):
+        if h is None or h.format != "JPEG" or h.extra["shrink"] != 1 or getattr(self, "_drafted", False):
             return None
         self._drafted = True
         if size:
             k = min(w // size[0], t // size[1])
-            h.shrink = k = next((v for v in (8, 4, 2) if k >= v), 1)
-            h.size = self._size = ((w + k - 1) // k, (t + k - 1) // k)
-        return self._mode, (0, 0, w / h.shrink, t / h.shrink)
+            h.extra["shrink"] = k = next((v for v in (8, 4, 2) if k >= v), 1)
+            h.size = h.extra["size"] = self._size = ((w + k - 1) // k, (t + k - 1) // k)
+        return self._mode, (0, 0, w / h.extra["shrink"], t / h.extra["shrink"])
+
+    @property
+    def fp(self):
+        """The file, while the pixels are still to be read from it."""
+        return self._file and self._file.f
 
     def close(self):
-        pass
+        """Lets go of a file that the pixels weren't read from. They can't be after this."""
+        if self._file is not None:
+            self._file.close()
 
     def verify(self):
         """Checks that the file is whole. The image must be opened again afterwards, as with Pillow."""
         h = self._head
         if h is not None:
             try:
-                h.load()
+                if not (h.end and self._file and self._file.ends_in(h.end)):
+                    (h.check or h.load)()
             except F.Broken as e:
                 raise OSError(str(e)) from None
 
@@ -1247,6 +1372,32 @@ class ImageFile(Image):
         return Image.__getstate__(self)
 
 
+class _Theirs(ImageFile):
+    """An image in a format that Pillow reads. Its pixels come over when they are first needed."""
+
+    def __init__(self, im, filename, file):
+        info, more = dict(im.info), {}
+
+        def load():
+            try:
+                im.load()
+            except SyntaxError as e:
+                raise F.Broken(str(e)) from None
+            file.close()  # not after an error: a second try meets the same one
+            info.update(im.info)
+            more["palette"], more["size"] = _pillow.palette(im), im.size
+            return im.mode, _pillow.pixels(im, True)
+        head = F.Header(im.format, im.mode, im.size, info, load)
+        head.extra, head.check = more, im.verify
+        super().__init__(head, filename, file)
+        for k in ("tag", "tag_v2"):
+            if hasattr(im, k):
+                setattr(self, k, getattr(im, k))
+
+    def draft(self, mode, size):
+        return None
+
+
 def _restore(state):
     im = Image()
     im.__setstate__(state)
@@ -1263,6 +1414,18 @@ class ImageTransformHandler:
         raise NotImplementedError
 
 
+def _passed(name):
+    def method(self, *a, **k):
+        return self._pass(name, *a, **k)
+    method.__name__ = method.__qualname__ = name
+    return method
+
+
+# One by one rather than with __getattr__, which would slow down every look at an image's attributes.
+for _n in ("effect_spread", "getprojection", "remap_palette", "toqimage", "toqpixmap", "getxmp", "tobitmap", "show"):
+    setattr(Image, _n, _passed(_n))
+
+
 # ---- making images ----
 
 def _check(size):
@@ -1275,14 +1438,17 @@ def _check(size):
 
 
 def new(mode, size, color=0):
-    _check(size)
-    if mode not in _SIZES:
-        return _pillow.module("Image", f"Mode {mode}").new(mode, size, color)
-    w, h = (int(v) if v == int(v) and not isinstance(v, float) else _whole(v) for v in size)
+    if type(size) is tuple and len(size) == 2 and type(size[0]) is type(size[1]) is int and size[0] >= 0 and size[1] >= 0 and mode in _SIZES:
+        w, h = size
+    else:
+        _check(size)
+        if mode not in _SIZES:
+            return _pillow.module("Image", f"Mode {mode}").new(mode, size, color)
+        w, h = (int(v) if v == int(v) and not isinstance(v, float) else _whole(v) for v in size)
     im = Image()
     im._mode, im._size = mode, (w, h)
     if mode == "P":
-        im._palette = b"" if isinstance(color, (tuple, list, str)) else bytes(v for i in range(256) for v in (i, i, i))
+        im._palette = b""  # black, until the program sets one
     k, ink = _SIZES[mode], im._ink(0 if color is None else color)
     n = w * h
     if not ink:
@@ -1309,11 +1475,11 @@ def frombytes(mode, size, data, decoder_name="raw", *args):
     im = Image()
     im._mode, im._size = mode, (w, h)
     if mode == "P":
-        im._palette = bytes(v for i in range(256) for v in (i, i, i))
+        im._palette = b""
     if not w or not h:
         return im
     m = memoryview(data)
-    data = m.cast("B") if m.contiguous else memoryview(m.tobytes())
+    data = m.cast("B") if m.c_contiguous else memoryview(m.tobytes())
     row = (w + 7) // 8 if raw == "1" else w * {"BGR": 3, "RGB": 3, "HSV": 3, "BGRX": 4, "RGBX": 4, "BGRA": 4, "RGBA": 4, "L": 1, "P": 1, "LA": 2, "I;16": 2, "XRGB": 4, "ARGB": 4}.get(raw, 0)
     if not row:
         return _pillow.call("Image", "frombytes", mode, size, bytes(data), "raw", *args)
@@ -1336,15 +1502,17 @@ def frombytes(mode, size, data, decoder_name="raw", *args):
     elif raw == "LA":
         px = N.convert(data, w, 7, b"", n)
     elif raw in ("RGB", "BGR", "HSV"):
-        px = N.convert(data, w, 5, b"", n)
+        px = N.convert(data, w, 33 if raw == "BGR" else 5, b"", n)
+    elif raw in ("BGRX", "BGRA"):
+        px = N.convert(data, w, 32 if mode == "RGB" else 31, b"", n)
+    elif raw in ("RGBA", "RGBX") and mode == "RGB":
+        px = N.convert(data, w, 3, b"", n)
     else:
         px = bytearray(data)
         if raw in ("XRGB", "ARGB"):
             px[0::4], px[1::4], px[2::4], px[3::4] = px[1::4], px[2::4], px[3::4], px[0::4]
         if mode == "RGB":
             px = N.convert(px, w, 3, b"", n)
-    if raw in ("BGR", "BGRX", "BGRA"):
-        px[0::4], px[2::4] = px[2::4], px[0::4]
     fits = {"1": ("1",), "L": ("L",), "P": ("P", "L"), "I;16": ("I;16",), "LA": ("LA",), "RGB": ("RGB", "BGR", "BGRX", "RGBX", "XRGB", "BGRA", "RGBA"), "RGBA": ("RGBA", "BGRA", "RGB", "BGR", "ARGB"), "HSV": ("HSV",)}
     if raw not in fits[mode]:
         if mode == "1" and raw == "L":
@@ -1355,8 +1523,31 @@ def frombytes(mode, size, data, decoder_name="raw", *args):
     return im
 
 
+#: Modes whose pixels lie in memory as a program's own bytes do, so that they can be used where they are.
+_SHARED = ("L", "P", "RGBA", "I;16")
+
+
 def frombuffer(mode, size, data, decoder_name="raw", *args):
-    return frombytes(mode, size, data, decoder_name, *(args or (mode, 0, 1)))
+    """An image on the program's own bytes, where the mode allows it: it shows what the program changes there later. Changing the image
+    gives it a copy first. Other modes and layouts are copied at once."""
+    if len(args) == 1 and isinstance(args[0], tuple):
+        args = args[0]
+    args = args or (mode, 0, 1)
+    if mode in _SHARED and decoder_name == "raw" and args in ((mode,), (mode, 0), (mode, 0, 1)):
+        _check(size)
+        w, h = size
+        m = memoryview(data)
+        if w and h and m.c_contiguous:
+            n = w * h * _SIZES[mode]
+            m = m.cast("B").toreadonly()
+            if len(m) < n:
+                raise ValueError("buffer is not large enough")
+            im = Image()
+            im._mode, im._size, im._pixels, im.readonly = mode, (w, h), m if len(m) == n else m[:n], 1
+            if mode == "P":
+                im._palette = b""
+            return im
+    return frombytes(mode, size, data, decoder_name, *args)
 
 
 _ARRAYS = {(1, 1, "|b1"): "1", (1, 1, "|u1"): "L", (1, 1, "<u2"): "I;16", (2, "|u1"): "LA", (3, "|u1"): "RGB", (4, "|u1"): "RGBA"}
@@ -1373,17 +1564,20 @@ def fromarray(obj, mode=None):
             return _pillow.call("Image", "fromarray", obj, mode)
         raise TypeError(f"Cannot handle this data type: {(1, 1) + shape[2:]}, {kind}")
     size = (1, shape[0]) if len(shape) == 1 else (shape[1], shape[0])
-    data = obj.tobytes() if hasattr(obj, "tobytes") else obj
+    try:
+        data = memoryview(obj)
+    except TypeError:
+        data = obj.tobytes() if hasattr(obj, "tobytes") else a["data"]
     if found == "1":
         im = frombytes("L", size, data)
         im._pixels = im._pixels.translate(b"\0" + b"\xff" * 255)
         im._mode = "1"
     else:
-        im = frombytes(found, size, data)
+        im = frombuffer(found, size, data)
     if mode and mode != found:
         if (found, mode) not in (("L", "P"), ("RGBA", "RGBX")):
             return _pillow.call("Image", "fromarray", obj, mode)
-        im.putpalette(bytes(v for i in range(256) for v in (i, i, i)))
+        im.putpalette(b"")
     return im
 
 
@@ -1397,42 +1591,70 @@ def open(fp, mode="r", formats=None):
     name = ""
     if isinstance(fp, (str, bytes, os.PathLike)):
         name = os.fspath(fp)
-        with builtins.open(name, "rb") as f:
-            data = f.read()
+        f = builtins.open(name, "rb", 0)
+        if f.seekable():
+            file = F.Source(f, True)
+        else:
+            with f:
+                file = F.Source(f.read())
     else:
         try:
             fp.seek(0)
         except (AttributeError, io.UnsupportedOperation):
-            pass
-        data = fp.read()
+            file = F.Source(bytes(fp.read()))
+        else:  # the bytes behind a BytesIO are shared, not copied, so there is nothing to gain by waiting
+            file = F.Source(fp.getvalue() if type(fp) is io.BytesIO else fp)
         n = getattr(fp, "name", "")
         name = n if isinstance(n, (str, bytes)) else ""
-    head, why = None, None
     try:
-        head = F.read(data)
-    except F.Broken as e:
-        why = str(e)
+        im = _open(fp, name, file, formats)
+        if type(im) is ImageFile:
+            _bomb(*im._size)
+        return im
+    except BaseException:
+        file.close()
+        raise
+
+
+_PLUGINS = {b"II*\0": "Tiff", b"MM\0*": "Tiff", b"\x89PNG\r\n\x1a\n": "Png", b"\0\0\1\0": "Ico", b"BM": "Bmp", b"RIFF": "WebP"}
+
+
+def _open(fp, name, file, formats):
+    head, why = file.header()
     if head and formats is not None and head.format not in [f.upper() for f in formats]:
         head = None
     if head is None:
         if _pillow.find():
             P = _pillow.module("Image")
             # The limit a program has set here, and the errors and warnings it looks for, hold for Pillow's readers too.
-            P.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
-            P.DecompressionBombWarning, P.DecompressionBombError = DecompressionBombWarning, DecompressionBombError
+            if P.MAX_IMAGE_PIXELS is not MAX_IMAGE_PIXELS or P.DecompressionBombError is not DecompressionBombError:
+                P.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+                P.DecompressionBombWarning, P.DecompressionBombError = DecompressionBombWarning, DecompressionBombError
             try:
-                im = P.open(io.BytesIO(data), formats=formats)
+                known = None if formats is not None else next((v for k, v in _PLUGINS.items() if file.data.startswith(k)), None)
+                if known:  # only the reader it takes, as Pillow does when it has a name to go by
+                    _pillow.module(known + "ImagePlugin")
+                    try:
+                        im = P.open(file.again(), formats=(known.upper(),))
+                    except P.UnidentifiedImageError:
+                        known = None
+                if not known:
+                    im = P.open(file.again(), formats=formats)
                 _ = im.size
             except P.UnidentifiedImageError:
                 raise UnidentifiedImageError(f"cannot identify image file {name or fp!r}") from None
-            if getattr(im, "n_frames", 1) > 1:
+            try:
+                # A TIFF file whose first picture is also its last says so; asking Pillow would have it look for more.
+                if im.mode not in _SIZES or getattr(im, "_TiffImageFile__next", 1) != 0 and getattr(im, "n_frames", 1) > 1:
+                    return im
+            except Exception:  # damage further on, which Pillow meets only when it gets there
                 return im
-            return _pillow.from_pillow(im)
+            return _Theirs(im, name, file)
+        data = file.all()
         kind = F.name_of(data) or ("animated or unusual" if why is None and data[:3] in (b"\x89PN", b"\xff\xd8\xff", b"RIF", b"BM") else None)
         more = f": {kind} files aren't covered by bloodpill. To add them, run: pip install pillow" if kind else f": {why}" if why else ""
         raise UnidentifiedImageError(f"cannot identify image file {name or fp!r}{more}")
-    _bomb(*head.size)
-    return ImageFile(head, name)
+    return ImageFile(head, name, file)
 
 
 # ---- two images into one ----
@@ -1448,15 +1670,36 @@ def alpha_composite(im1, im2):
     return a._new("RGBA", a._size, N.pair(a._pixels, b._pixels, -1, 0.0))
 
 
+def _shared_part(a, b):
+    """The part that two images both have, when one is larger."""
+    if a._size == b._size:
+        return a, b
+    box = (0, 0, min(a.width, b.width), min(a.height, b.height))
+    return a.crop(box), b.crop(box)
+
+
 def _both(a, b, how, t=0.0):
-    a, b = a.im, b.im
+    a, b = _shared_part(a.im, b.im) if how else (a.im, b.im)
     if a._mode != b._mode:
         raise ValueError("images do not match")
     if a._size != b._size:
         raise ValueError("images do not match")
-    if a._mode in ("P", "I;16"):
+    if a._mode == "I;16" or a._mode in ("P", "1") and not how:
         raise ValueError("image has wrong mode")
     return a._new(a._mode, a._size, N.pair(a._pixels, b._pixels, how, t, a._mode in _THREE))
+
+
+def _rarer(a, b, how, scale=1.0, more=0.0, only=None):
+    """The combinations of ImageChops that bp_rarer has."""
+    a, b = _shared_part(a.im, b.im)
+    m = a._mode
+    if m != b._mode:
+        raise ValueError("images do not match")
+    if m == "I;16" or only and m != only:
+        raise ValueError("image has wrong mode")
+    if not scale:
+        raise ValueError("scale must not be 0")
+    return a._new(m, a._size, N.rarer(a._pixels, b._pixels, how, scale, more, m in _THREE))
 
 
 def blend(im1, im2, alpha):

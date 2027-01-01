@@ -60,15 +60,18 @@ fn weights(src: u64, dst: u64, f: i32, from: f64, to: f64) -> Weights {
     let st = if scale < 1.0 { 1.0 } else { scale }; let base: f64 = match f { 1 => 3.0, 3 => 2.0, 4 => 0.5, _ => 1.0 }
     let sup = base * st; let inside = 1.0 / st; let most = sup.ceil().to_u64() * 2 + 1; let kmax = (most + 10) / 8 * 8; let room = (most + 3) / 4 * 4
     let r = Weights { start: Vec.filled(dst, 0u64), count: Vec.filled(dst, 0u64), most: 1, kmax, hi: Vec.filled(dst * kmax, 0i16), lo: Vec.filled(dst * kmax, 0i16), s: 0, bias: Vec.filled(dst, 0i32), near: 0 }
-    let t: Vec<f64> = Vec.filled(room, 0.0); let w: Vec<i32> = Vec.filled(room + kmax + 8, 0i32); let all: Vec<i32> = Vec.filled(dst * kmax, 0i32); let most_of = std.simd.i32x8.splat(0); let was: u64 = 0
+    let t: Vec<f64> = Vec.filled(room, 0.0); let w: Vec<i32> = Vec.filled(room + kmax + 8, 0i32); let all: Vec<i32> = Vec.filled(dst * kmax, 0i32); let most_of = std.simd.i32x8.splat(0); let was: u64 = 0; let ended: u64 = 0
     let turns = turns_of(if f == 1 { 1.0471975511965976 / st } else { 0.0 })
     for i in 0..dst {
         let ctr = from + (i.to_f64() + 0.5) * scale; let lo = ctr - sup + 0.5
         let a = if lo < 0.0 { 0u64 } else { lo.to_u64() }; let n = std.num.min<u64>((ctr + sup + 0.5).to_u64(), src) - a; let n4 = (n + 3) / 4 * 4
         values_at(f, a.to_f64() - ctr + 0.5, inside, turns, mut t[0..n4]); let sum = 0.0; for v in t[0..n] { sum += v }
         whole_of(t[0..n4], sum, mut w[0..n4]); if n4 > was { was = n4 }
-        while n > 1 && w[n - 1] == 0 { n -= 1 }
-        let s: u64 = 0; while s + 1 < n && w[s] == 0 { s += 1 }
+        // Weights of zero at either end are left out, but never so many that the rows or columns in use would go back from one output to the next.
+        while n > 1 && w[n - 1] == 0 && a + n > ended { n -= 1 }
+        ended = a + n
+        let after = from + ((i + 1).to_f64() + 0.5) * scale - sup + 0.5; let limit = if after < 0.0 { 0u64 } else { after.to_u64() }
+        let s: u64 = 0; while s + 1 < n && w[s] == 0 && a + s < limit { s += 1 }
         // Zeros after the last one, also in place of what came from beyond the picture's edge or from a longer output before this one.
         while was > n { was -= 1; w[was] = 0 }; was = n; let k: u64 = 0;
         while k < kmax { let v = std.simd.i32x8.load_slice(w, s + k); v.store_slice(mut all, i * kmax + k); most_of = std.simd.i32x8.max(most_of, std.simd.i32x8.max(v, std.simd.i32x8.splat(0) - v)); k += 8 }

@@ -161,7 +161,7 @@ fn down(s: [u8], at: [u64], w: [u32], plain: bool, o: simd<u8, 64>, mut d: [u8])
 @export("bp_resize")
 pub fn bp_resize(src: [u8], sw: u64, sh: u64, mut dst: [u8], dw: u64, dh: u64, filter: i32, kind: u64, box: [f64], mut work: [u8]) -> i32 {
     if sw == 0 || sh == 0 || dw == 0 || dh == 0 || sw > 1000000 || sh > 1000000 || dw > 1000000 || dh > 1000000 || src.len() != sw * sh * 4 || dst.len() != dw * dh * 4 || kind == 1 { return -2 }
-    if box.len() != 4 || !(box[0] >= 0.0 && box[1] >= 0.0 && box[2] <= sw.to_f64() && box[3] <= sh.to_f64() && box[2] > box[0] && box[3] > box[1]) { return -2 }
+    if box.len() != 4 || !(box[0] >= 0.0 && box[1] >= 0.0 && box[2] <= sw.to_f64() && box[3] <= sh.to_f64() && box[2] >= box[0] && box[3] >= box[1]) { return -2 }
     let x_too = dw != sw || box[0] != 0.0 || box[2] != dw.to_f64(); let y_too = dh != sh || box[1] != 0.0 || box[3] != dh.to_f64()
     let multiply = kind == 4; let divide = kind == 4 || kind == 36; let row = sw * 4; let out = dw * 4
     // Pillow goes down first when the height shrinks by more than twice as many pixels as the width.

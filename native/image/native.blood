@@ -153,3 +153,12 @@ pub fn png_native(data: [u8], first_len: u64, passes: [NativePass], depth: u32, 
     }
     NativePng { raw: move raw, tail }
 }
+
+/// Four-byte pixels that someone else keeps. The encoders take these, so that saving doesn't start with a copy.
+@derive(Copy)
+pub struct Sheet { w: u32, h: u32, pixels: [u8] }
+pub fn sheet(source: view Image) -> Sheet from { source } { Sheet { w: source.w, h: source.h, pixels: source.pixels.view_of() } }
+pub fn sheet_whole(source: Sheet) fails { Error } {
+    if source.w == 0 || source.h == 0 { fail Error.Unsupported }
+    if source.pixels.len() != pixel_bytes(source.w, source.h, MAX_RASTER_PIXELS)? { fail Error.Malformed }
+}

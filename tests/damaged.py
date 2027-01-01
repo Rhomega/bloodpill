@@ -6,7 +6,7 @@ _pillow._found = None  # no handing over
 warnings.simplefilter("ignore")
 r = random.Random(int(sys.argv[1])); n = int(sys.argv[2])
 seeds = []
-for f, m, o in (("PNG", "RGB", {}), ("PNG", "RGBA", {}), ("PNG", "P", {}), ("PNG", "1", {}), ("JPEG", "RGB", {}), ("JPEG", "L", {}), ("WEBP", "RGBA", {"lossless": True}), ("GIF", "RGB", {}), ("BMP", "RGB", {})):
+for f, m, o in (("PNG", "RGB", {}), ("PNG", "RGBA", {}), ("PNG", "P", {}), ("PNG", "1", {}), ("JPEG", "RGB", {}), ("JPEG", "L", {}), ("WEBP", "RGBA", {"lossless": True}), ("GIF", "RGB", {}), ("BMP", "RGB", {}), ("BMP", "L", {}), ("BMP", "P", {}), *(("TIFF", m, {}) for m in ("RGB", "RGBA", "L", "P", "1"))):
     im = Image.new(m if m != "P" else "L", (61, 47), 40 if m in "1PL" else "teal")
     if m in ("RGB", "RGBA") and f != "GIF": im = Image.frombytes(m, im.size, bytes(i * 7 % 251 for i in range(61 * 47 * len(m))))
     if m == "P": im = im.convert("P")
@@ -28,7 +28,8 @@ for i in range(n):
         else:
             im = Image.open(io.BytesIO(d)); im.convert("RGB").resize((9, 9)); opened += 1
             for k in range(1, min(im.n_frames, 9)): im.seek(k); im.convert("L")
-    except (OSError, ImportError, Image.DecompressionBombError): refused += 1
+            Image.open(io.BytesIO(d)).verify()
+    except (OSError, SyntaxError, ImportError, Image.DecompressionBombError): refused += 1
     except Exception as e: odd[f"{'font' if s is font else d[:4]} {type(e).__name__}: {str(e)[:70]}"] += 1
 print(opened, "opened,", refused, "refused cleanly,", sum(odd.values()), "other errors"); [print("  ", v, k) for k, v in odd.most_common(12)]
 sys.exit(sum(odd.values())>0)

@@ -12,10 +12,10 @@ https://github.com/user-attachments/assets/41609e1a-77a4-4604-813b-614946f3c824
 
 Agents look at a lot of screenshots: open, shrink, save, repeat. BloodPill does that work with Pillow's command names and Pillow's exact pixels, in a fraction of the time.
 
-- **Faster than Pillow in 190 of 204 timings, and ties in the other 14.** A tie is within 10%. [Measured](BENCHMARKS.md) on an Intel Xeon, for the work that BloodPill does itself. Some calls outside those timings are slower than in Pillow, such as reading single pixels in a loop. [BENCHMARKS.md](BENCHMARKS.md#slower-than-pillow) lists them.
+- **Faster than Pillow in 190 of 204 timings, and ties in the other 14.** A tie is within 10%. [Measured](BENCHMARKS.md) on an Intel Xeon, for the work that BloodPill does itself. A few calls outside those timings are slower than in Pillow, such as opening a compressed TIFF. [BENCHMARKS.md](BENCHMARKS.md#slower-than-pillow) lists them.
 - **Nothing to rewrite.** Two commands, and `from PIL import Image` uses BloodPill.
-- **2.2 MB**, about a tenth of Pillow's size.
-- **Tested on agents.** 4,799 of 4,800 tests from browser-use, cua, OSWorld, smolagents, BrowserGym and OpenAI's computer-use sample pass with BloodPill alone and no Pillow installed.
+- **2.4 MB**, against Pillow's 20.3.
+- **Tested on agents.** 4,845 of 4,846 tests from browser-use, cua, OSWorld, smolagents, BrowserGym and OpenAI's computer-use sample pass with BloodPill alone and no Pillow installed. Those are the tests that pass with Pillow on the same machine.
 
 ## Install
 
@@ -63,11 +63,11 @@ NeedsPillow: ImageFilter.MedianFilter isn't covered by bloodpill. To add it, run
 
 | | In BloodPill | Needs Pillow |
 |---|---|---|
-| **Open** | PNG, JPEG, WebP, GIF, BMP | TIFF, ICO, AVIF, PPM, animated WebP, CMYK JPEG |
-| **Save** | PNG, JPEG, WebP, GIF (animated too), BMP | animated WebP, TIFF, ICO, AVIF, MPO |
-| **Change** | resize, reduce, thumbnail, crop, paste, blend, rotate, flip, point, channels, histograms, EXIF, and the common parts of ImageOps, ImageChops, ImageStat and ImageEnhance | color lookup tables, `ImageOps.autocontrast`, `ImageEnhance.Sharpness` |
+| **Open** | PNG, JPEG, WebP, GIF, BMP, and uncompressed TIFF | other TIFF, ICO, AVIF, PPM, animated WebP, CMYK JPEG |
+| **Save** | PNG, JPEG, WebP, GIF (animated too), BMP, and uncompressed TIFF | animated WebP, other TIFF, ICO, AVIF, MPO |
+| **Change** | resize, reduce, thumbnail, crop, paste, blend, rotate, flip, point, channels, histograms, EXIF, and the common parts of ImageOps, ImageChops, ImageStat and ImageEnhance | color lookup tables |
 | **Convert** | between RGB, RGBA, L, LA, 1 and HSV, and from palettes | CMYK, YCbCr, `convert("P")` without an adaptive palette, and the I and F modes |
-| **Filter** | Gaussian and box blurs, 3x3 and 5x5 kernels, Pillow's ready-made filters | median, min, max, unsharp mask |
+| **Filter** | Gaussian and box blurs, 3x3 and 5x5 kernels, unsharp mask, Pillow's ready-made filters | median, min, max |
 | **Palettes** | median cut, and octree where there is transparency | octree for pictures without it |
 | **Draw** | lines, boxes, ellipses, arcs, chords, pie slices, polygons, and text from TrueType fonts | PostScript-outline fonts (.otf) |
 
@@ -113,6 +113,7 @@ What does differ:
 - **GIFs open as RGB or RGBA**, not in palette mode.
 - **Palettes for see-through random noise** can pick other colors that are just as near.
 - **`Image.new("1", size, 1)`** has white pixels that read as 255. In Pillow they read as 1.
+- **Pasting a number onto a 16-bit picture** sets that number. Pillow repeats its low byte.
 - **`putalpha` on a palette image** gives RGBA. Pillow gives its own PA mode.
 - **Stamping a picture onto itself** with `ImageDraw.bitmap`, or filling a black-and-white picture through itself, gives another result.
 - **`progressive` and `optimize`** are accepted for JPEG and ignored.
@@ -125,6 +126,8 @@ If you can live with values up to 3 levels off out of 255, `bloodpill.quick_blur
 ## Good to know
 
 Most agent projects list Pillow as a requirement, so `pip` installs it as well. BloodPill still does the work, but the smaller size only shows once a project drops that line.
+
+Like Pillow, BloodPill reads a file's pixels when they are first needed. Until then the file has to stay open and unchanged, so call `load()` before you close or replace it.
 
 BloodPill is an independent project. It isn't made by the Blood team or the Pillow team.
 

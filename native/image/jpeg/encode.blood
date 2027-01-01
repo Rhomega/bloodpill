@@ -97,7 +97,7 @@ priv fn tile_444_interior(pixels: [u8], stride: u64, base: u64,
 /// Convert one MCU directly from RGBA. The last tile replicates edge pixels.
 @cold
 @overflow(wrap)
-priv fn tile_at(source: view image.Image, bx: u32, by: u32, mut y_block: [i32; 64], mut cb_block: [i32; 64], mut cr_block: [i32; 64]) {
+priv fn tile_at(source: image.Sheet, bx: u32, by: u32, mut y_block: [i32; 64], mut cb_block: [i32; 64], mut cr_block: [i32; 64]) {
     let width = source.w.to_u64()
     let last_x = source.w - 1
     let last_y = source.h - 1
@@ -117,7 +117,7 @@ priv fn tile_at(source: view image.Image, bx: u32, by: u32, mut y_block: [i32; 6
 
 /// Eight RGBA pixels, extending the last column only on the right edge.
 @inline
-priv fn rgb8_load(source: view image.Image, x: u32, y: u32) -> simd<i32, 8> {
+priv fn rgb8_load(source: image.Sheet, x: u32, y: u32) -> simd<i32, 8> {
     let start = y.to_u64() * source.w.to_u64() * 4
     if x + 8 <= source.w { return std.simd.i32x8.load(source.pixels, start + x.to_u64() * 4) }
     let rgba = [0i32; 8]
@@ -204,7 +204,7 @@ priv fn tile_420_mcu_interior(pixels: [u8], stride: u64, base: u64,
 /// One luma quadrant and its 4×4 chroma cells (edge MCUs and tests).
 @cold
 @overflow(wrap)
-priv fn tile_420(source: view image.Image, bx: u32, by: u32, offset: u64,
+priv fn tile_420(source: image.Sheet, bx: u32, by: u32, offset: u64,
     mut y_block: [i16; 64], mut cb_block: [i16; 64], mut cr_block: [i16; 64]) {
     for row in 0..4u64 {
         let cb = lanes8(0)
@@ -494,16 +494,16 @@ priv fn emit_header(mut out: Vec<u8>, w: u32, h: u32, luma: [u16; 64], chroma: [
     for byte in [3u8, 1, 0, 2, 0x11, 3, 0x11, 0, 63, 0] { out.push(byte) }
 }
 
-pub fn encode(source: view image.Image, quality: u32) -> Vec<u8> fails { image.Error } {
+pub fn encode(source: image.Sheet, quality: u32) -> Vec<u8> fails { image.Error } {
     encode_with(source, quality, .Y444)?
 }
 
-pub fn encode_420(source: view image.Image, quality: u32) -> Vec<u8> fails { image.Error } {
+pub fn encode_420(source: image.Sheet, quality: u32) -> Vec<u8> fails { image.Error } {
     encode_with(source, quality, .Y420)?
 }
 
 @cold
-priv fn encode_420_edge_mcu(source: view image.Image, bx: u32, by: u32,
+priv fn encode_420_edge_mcu(source: image.Sheet, bx: u32, by: u32,
     mut stage: [u8; 16392], mut bs: BitState,
     mut preds: [i32; 3], y_quant: view Quantizer, c_quant: view Quantizer, positions: view [u64; 2048],
     enc0: view HuffEnc, enc1: view HuffEnc) {
@@ -539,7 +539,7 @@ priv fn encode_420_edge_mcu(source: view image.Image, bx: u32, by: u32,
     preds[2] = encode_block(mut stage, mut bs, acr, ws, preds[2], enc1)
 }
 
-priv fn encode_420_scan(source: view image.Image,
+priv fn encode_420_scan(source: image.Sheet,
     mut writer: BitWriter, y_quant: view Quantizer, c_quant: view Quantizer,
     enc0: view HuffEnc, enc1: view HuffEnc) {
     let mcu_x = ceil_div(source.w, 16)
@@ -550,7 +550,7 @@ priv fn encode_420_scan(source: view image.Image,
     let positions = [0u64; 2048]
     init_ac_positions(mut positions)
     let ws = [0i16; 256]
-    let pixels = source.pixels.view_of()
+    let pixels = source.pixels
     let stride = source.w.to_u64() * 4
     let bs = BitState { buffer: writer.buffer, count: writer.count, pos: writer.pos }
     for my in 0..mcu_y {
@@ -582,7 +582,7 @@ priv fn encode_420_scan(source: view image.Image,
     writer.buffer = bs.buffer; writer.count = bs.count; writer.pos = bs.pos
 }
 
-priv fn encode_444_scan(source: view image.Image,
+priv fn encode_444_scan(source: image.Sheet,
     mut writer: BitWriter, y_quant: view Quantizer32, c_quant: view Quantizer32,
     enc0: view HuffEnc, enc1: view HuffEnc) {
     let positions = [0u64; 2048]
@@ -594,7 +594,7 @@ priv fn encode_444_scan(source: view image.Image,
     let cb_block = [0i32; 64]
     let cr_block = [0i32; 64]
     let ws = [0i16; 256]
-    let pixels = source.pixels.view_of(); let stride = source.w.to_u64() * 4
+    let pixels = source.pixels; let stride = source.w.to_u64() * 4
     let bs = BitState { buffer: writer.buffer, count: writer.count, pos: writer.pos }
     for my in 0..mcu_y {
         let by = my * 8; let full_y = by + 8 <= source.h; let row_base = by.to_u64() * stride
@@ -614,9 +614,9 @@ priv fn encode_444_scan(source: view image.Image,
     writer.buffer = bs.buffer; writer.count = bs.count; writer.pos = bs.pos
 }
 
-priv fn encode_with(source: view image.Image, quality: u32, subsampling: Subsampling) -> Vec<u8> fails { image.Error } {
+priv fn encode_with(source: image.Sheet, quality: u32, subsampling: Subsampling) -> Vec<u8> fails { image.Error } {
     if quality == 0 || quality > 100 || source.w > 65535 || source.h > 65535 { fail image.Error.Unsupported }
-    let _ = image.source_bytes(source, image.MAX_RASTER_PIXELS)?
+    image.sheet_whole(source)?
     let luma = scaled_quant(LUMA_QUANT, quality)
     let chroma = scaled_quant(CHROMA_QUANT, quality)
     let out: Vec<u8> = Vec.with_capacity_u8(source.w.to_u64() * source.h.to_u64() / 2 + 4096)
@@ -643,18 +643,31 @@ priv fn encode_with(source: view image.Image, quality: u32, subsampling: Subsamp
     writer.bytes
 }
 
-/// One gray channel, taken from the first byte of each pixel (added for the standalone build).
-pub fn encode_gray(source: view image.Image, quality: u32) -> Vec<u8> fails { image.Error } {
-    if quality == 0 || quality > 100 || source.w > 65535 || source.h > 65535 { fail image.Error.Unsupported }
-    let _ = image.source_bytes(source, image.MAX_RASTER_PIXELS)?
+/// Eight by eight gray bytes, less 128; the last column and row go on past the edges.
+@inline
+priv fn tile_gray(px: [u8], w: u32, h: u32, bx: u32, by: u32, mut block: [i32; 64]) {
+    let whole = bx + 8 <= w
+    for y in 0..8u32 {
+        let row = std.num.min<u32>(by + y, h - 1).to_u64() * w.to_u64()
+        for x in 0..8u32 {
+            let at = if whole { bx + x } else { std.num.min<u32>(bx + x, w - 1) }
+            block[y * 8 + x] = px[row + at.to_u64()].to_i32() - 128
+        }
+    }
+}
+
+/// One gray channel, a byte to a pixel (added for the standalone build).
+pub fn encode_gray(px: [u8], w: u32, h: u32, quality: u32) -> Vec<u8> fails { image.Error } {
+    if quality == 0 || quality > 100 || w > 65535 || h > 65535 { fail image.Error.Unsupported }
+    if w == 0 || h == 0 || px.len() != w.to_u64() * h.to_u64() || px.len() > image.MAX_RASTER_PIXELS { fail image.Error.Unsupported }
     let luma = scaled_quant(LUMA_QUANT, quality)
-    let out: Vec<u8> = Vec.with_capacity_u8(source.w.to_u64() * source.h.to_u64() / 2 + 4096)
+    let out: Vec<u8> = Vec.with_capacity_u8(w.to_u64() * h.to_u64() / 2 + 4096)
     push16(mut out, 0xffd8)
     for byte in [0xffu8, 0xe0, 0, 16, 0x4a, 0x46, 0x49, 0x46, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 0xff, 0xdb, 0, 67, 0] { out.push(byte) }
     for i in 0..64u32 { out.push(luma[ZIGZAG[i]].to_u8()) }
     for byte in [0xffu8, 0xc0, 0, 11, 8] { out.push(byte) }
-    push16(mut out, source.h.to_u64())
-    push16(mut out, source.w.to_u64())
+    push16(mut out, h.to_u64())
+    push16(mut out, w.to_u64())
     for byte in [1u8, 1, 0x11, 0] { out.push(byte) }
     emit_dht_raw(mut out, 0, 0, DEFAULT_DC_LUMA_COUNTS[0..17], DEFAULT_DC_SYMBOLS[0..12])
     emit_dht_raw(mut out, 1, 0, DEFAULT_AC_LUMA_COUNTS[0..17], DEFAULT_AC_LUMA_SYMBOLS[0..162])
@@ -666,12 +679,12 @@ pub fn encode_gray(source: view image.Image, quality: u32) -> Vec<u8> fails { im
     let quant = quantizer32(luma)
     let positions = [0u64; 2048]
     init_ac_positions(mut positions)
-    let y = [0i32; 64]; let cb = [0i32; 64]; let cr = [0i32; 64]; let ws = [0i16; 256]; let pred: i32 = 0
+    let y = [0i32; 64]; let ws = [0i16; 256]; let pred: i32 = 0
     let bs = BitState { buffer: writer.buffer, count: writer.count, pos: writer.pos }
-    for my in 0..ceil_div(source.h, 8) {
-        for mx in 0..ceil_div(source.w, 8) {
+    for my in 0..ceil_div(h, 8) {
+        for mx in 0..ceil_div(w, 8) {
             if bs.pos >= 14336 { writer.pos = bs.pos; flush_stage(mut writer); bs.pos = 0 }
-            tile_at(source, mx * 8, my * 8, mut y, mut cb, mut cr)
+            tile_gray(px, w, h, mx * 8, my * 8, mut y)
             let active = fdct_quant(y, mut ws, quant, positions)
             pred = encode_block(mut writer.stage, mut bs, active, ws, pred, enc)
         }

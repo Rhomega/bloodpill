@@ -658,6 +658,8 @@ fn by_floats(s: [u8], mut d: [u8], y: u64, from: u64, to: u64, row: u64, px: u64
     let p0 = std.simd.u8x16.from_array([0, 4, 8, 12, z, z, z, z, z, z, z, z, z, z, z, z]); let p1 = std.simd.u8x16.from_array([z, z, z, z, 0, 4, 8, 12, z, z, z, z, z, z, z, z])
     let p2 = std.simd.u8x16.from_array([z, z, z, z, z, z, z, z, 0, 4, 8, 12, z, z, z, z]); let p3 = std.simd.u8x16.from_array([z, z, z, z, z, z, z, z, z, z, z, z, 0, 4, 8, 12]); let t = [0u8; 64]
     while i < to {
+        // The last few are done together with some that are done already.
+        if i + 16 > to && to >= from + 16 { i = to - 16 }
         if i + 16 <= to {
             let s0 = std.simd.f32x8.splat(start); let s1 = s0
             for j in 0..n {

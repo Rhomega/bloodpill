@@ -55,6 +55,9 @@ def find() -> str | None:
 
 def module(name: str, what: str | None = None):
     """Pillow's own module `name` ("" for the package), or NeedsPillow."""
+    got = sys.modules.get(f"{ALIAS}.{name}")
+    if got is not None and not getattr(getattr(got, "__spec__", None), "_initializing", False):
+        return got
     where = find()
     if not where:
         raise NeedsPillow(what or name)
@@ -73,13 +76,22 @@ def module(name: str, what: str | None = None):
 # ---- carrying images across ----
 
 def to_pillow(v):
-    """Our images inside `v` as Pillow's."""
+    """Our images inside `v` as Pillow's. Where the pixels lie in memory as Pillow's do, both use the same; Pillow copies them before it changes any."""
     from . import Image, ImageFont
     if isinstance(v, Image._Ours):
         v.load()
-        raw = "I;16" if v.mode == "I;16" else v.mode
-        im = module("Image").frombytes(v.mode, v.size, v.tobytes(), "raw", raw)
-        if v.mode == "P" and v._palette:
+        P, m = module("Image"), v._mode
+        if not v.width or not v.height:
+            im = P.new(m, v.size)
+        elif m in Image._SHARED:
+            im = P.frombuffer(m, v.size, v._pixels, "raw", m, 0, 1)
+        elif m == "RGB":
+            im = P.frombytes(m, v.size, v._pixels, "raw", "RGBX")
+        elif m == "1":
+            im = P.frombytes(m, v.size, v._pixels, "raw", "1;8")
+        else:
+            im = P.frombytes(m, v.size, v.tobytes(), "raw", m)
+        if m == "P" and v._palette:
             im.putpalette(v._palette)
         im.info = dict(v.info)
         return im
@@ -92,18 +104,39 @@ def to_pillow(v):
     return v
 
 
+def pixels(v, share=False):
+    """The pixels of Pillow's image `v` as this package keeps them: a copy, or with `share` perhaps a view of the same memory, if nobody else has `v`."""
+    from . import Image
+    from . import _native as N
+    w, h = v.size
+    v.load()
+    if w and h and hasattr(v, "__arrow_c_array__"):
+        try:
+            px = N.from_arrow(v.__arrow_c_array__()[1], w * h * Image._SIZES[v.mode], v.mode in Image._THREE, share)
+            if px is not None:
+                return px
+        except ValueError:  # a large one, kept in several pieces
+            pass
+    return Image.frombytes(v.mode, v.size, v.tobytes())._pixels
+
+
+def palette(v):
+    return bytes(v.getpalette("RGB")) if v.mode == "P" else None
+
+
 def from_pillow(v):
     """Pillow's images inside `v` as BloodPill images. One in a mode we don't have stays Pillow's."""
-    from . import Image
     P = sys.modules.get(ALIAS + ".Image")
     if P is None:
         return v
+    from . import Image
     if isinstance(v, P.Image):
         if v.mode not in Image._SIZES:
             return v
-        im = Image.frombytes(v.mode, v.size, v.tobytes())
+        im = Image.Image()
+        im._mode, im._size, im._pixels = v.mode, v.size, pixels(v)
         if v.mode == "P":
-            im._palette = v.getpalette("RGB")
+            im._palette = palette(v)
         im.info = dict(v.info)
         im.format = v.format
         return im

@@ -376,14 +376,23 @@ priv fn latch_table(mut component: Component, quants: [[u16; 64]], present: [boo
 
 pub fn decode_frame(data: [u8], header: image.Header, move frame: Frame, caps: image.Caps, options: image.JpegOptions) -> image.Image fails { image.Error } {
     let pixels: Vec<u8> = []
-    let (w, h) = decode_frame_mode(data, header, move frame, caps, options, .Fresh, mut pixels)?
+    let none = [0u8; 1]
+    let (w, h) = decode_frame_mode(data, header, move frame, caps, options, .Fresh, mut pixels, mut none[..0])?
     image.Image { w, h, pixels: move pixels }
 }
 
 /// Decodes a probed JPEG frame as RGBA8 pixels appended onto `out`, returning `(w, h)`.
 /// On failure `out` is left unchanged.
 pub fn decode_frame_into(data: [u8], header: image.Header, move frame: Frame, caps: image.Caps, options: image.JpegOptions, mut out: Vec<u8>) -> (u32, u32) fails { image.Error } {
-    decode_frame_mode(data, header, move frame, caps, options, .Append, mut out)?
+    let none = [0u8; 1]
+    decode_frame_mode(data, header, move frame, caps, options, .Append, mut out, mut none[..0])?
+}
+
+/// Decodes a probed JPEG frame onto the caller's own buffer (added for the standalone build). It fails with `Room` when the buffer has
+/// another size than the picture: for an empty one, as soon as the first scan is long enough to be believed.
+pub fn decode_frame_onto(data: [u8], header: image.Header, move frame: Frame, caps: image.Caps, options: image.JpegOptions, mut onto: [u8]) -> (u32, u32) fails { image.Error } {
+    let none: Vec<u8> = []
+    decode_frame_mode(data, header, move frame, caps, options, .Onto, mut none, mut onto)?
 }
 
 @derive(Copy, Eq)
@@ -431,7 +440,7 @@ priv fn decode_baseline_ycc_kind(
     }
 }
 
-priv fn decode_frame_mode(data: [u8], header: image.Header, move frame: Frame, caps: image.Caps, options: image.JpegOptions, mode: OutMode, mut out: Vec<u8>) -> (u32, u32) fails { image.Error } {
+priv fn decode_frame_mode(data: [u8], header: image.Header, move frame: Frame, caps: image.Caps, options: image.JpegOptions, mode: OutMode, mut out: Vec<u8>, mut onto: [u8]) -> (u32, u32) fails { image.Error } {
     let scale = options.scale
     if scale != 1 && scale != 2 && scale != 4 && scale != 8 { fail image.Error.Unsupported }
     if header.w != frame.meta.w || header.h != frame.meta.h || header.channels.to_u64() != frame.components.len() {
@@ -458,6 +467,7 @@ priv fn decode_frame_mode(data: [u8], header: image.Header, move frame: Frame, c
         let segments = scan_segments(data, mut frame.cursor.at, frame.meta, total)?
         // Even a zero block costs at least one bit in the first DC scan.
         if scan_count == 0 && (total + 7) / 8 > segments[segments.len() - 1].end - start { fail .Malformed }
+        if mode == .Onto && onto.len() == 0 { fail image.Error.Room }
         scan_count += 1
         if !scan_count_allowed(scan_count) { fail image.Error.Malformed }
         for sc in scan.components { latch_table(mut frame.components[sc.index], frame.tables.quants, frame.tables.quant_present)? }
@@ -509,6 +519,7 @@ priv fn decode_frame_mode(data: [u8], header: image.Header, move frame: Frame, c
                     let seg0 = segments[0]
                     let dc_t = frame.tables.dc.view_of()
                     let ac_t = frame.tables.ac.view_of()
+                    if jpeg_onto(mode, onto, out_bytes)? { decode_baseline_ycc_kind(kind, data, seg0, meta, dc_t, ac_t, sc0, sc1, sc2, c0, c1, c2, options.conversion, mut onto)?; return (meta.w, meta.h) }
                     jpeg_try_write_out_u8(mode, out_bytes, mut out, { mut dst: [u8] =>
                         try { decode_baseline_ycc_kind(kind, data, seg0, meta, dc_t, ac_t, sc0, sc1, sc2, c0, c1, c2, options.conversion, mut dst)?; .Ok(()) } catch { e => .Err(e) }
                     })?
@@ -533,13 +544,15 @@ priv fn decode_frame_mode(data: [u8], header: image.Header, move frame: Frame, c
                 if at_eoi {
                     let max_work = plane_bytes * 16u64
                     scan_work = advance_scan_work(scan_work, total * (scan.se + 1u32 - scan.ss).to_u64(), max_work)?
-                    let out_bytes = frame.meta.w.to_u64() * frame.meta.h.to_u64() * 4u64
+                    let one = mode == .Onto && options.one_byte
+                    let out_bytes = frame.meta.w.to_u64() * frame.meta.h.to_u64() * (if one { 1u64 } else { 4u64 })
                     let meta = frame.meta
                     let seg0 = segments[0]
                     let dc_t = frame.tables.dc.view_of()
                     let ac_t = frame.tables.ac.view_of()
+                    if jpeg_onto(mode, onto, out_bytes)? { decode_baseline_gray_stream(data, seg0, meta, dc_t[sc0.dc], ac_t[sc0.ac], c0.quant, c0.alloc_x, options.conversion, one, mut onto)?; return (meta.w, meta.h) }
                     jpeg_try_write_out_u8(mode, out_bytes, mut out, { mut dst: [u8] =>
-                        try { decode_baseline_gray_stream(data, seg0, meta, dc_t[sc0.dc], ac_t[sc0.ac], c0.quant, c0.alloc_x, options.conversion, mut dst)?; .Ok(()) } catch { e => .Err(e) }
+                        try { decode_baseline_gray_stream(data, seg0, meta, dc_t[sc0.dc], ac_t[sc0.ac], c0.quant, c0.alloc_x, options.conversion, one, mut dst)?; .Ok(()) } catch { e => .Err(e) }
                     })?
                     return (meta.w, meta.h)
                 }
@@ -549,5 +562,5 @@ priv fn decode_frame_mode(data: [u8], header: image.Header, move frame: Frame, c
         decode_scan(data, mut frame.components, frame.tables.dc, frame.tables.ac, scan, segments, frame.meta, options, mut scan_work)?
     }
     if scan_count == 0 || frame.meta.scanned != (1u32 << header.channels.to_u32()) - 1 { fail image.Error.Malformed }
-    render_into_mode(mut frame.components, frame.meta, options, mode, mut out)?
+    render_into_mode(mut frame.components, frame.meta, options, mode, mut out, mut onto)?
 }

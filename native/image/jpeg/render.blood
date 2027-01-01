@@ -409,13 +409,27 @@ pub fn render_gray_row(plane: [u8], src_off: u64, width: u32, mut dst: [u8], row
     }
 }
 
+/// A gray row as it is, or as RGBA.
+@inline
+pub fn gray_row(plane: [u8], at: u64, width: u32, mut dst: [u8], row: u64, one_byte: bool) {
+    if !one_byte { render_gray_row(plane, at, width, mut dst, row); return }
+    let _ = std.slice.copy_bytes(mut dst[row..row + width.to_u64()], plane[at..at + width.to_u64()])
+}
+
 @overflow(wrap)
-priv fn render_gray_dst(comp: Component, plan: SamplePlan, meta: Metadata, mut dst: [u8]) {
+priv fn render_gray_dst(comp: Component, plan: SamplePlan, meta: Metadata, one_byte: bool, mut dst: [u8]) {
     let plane = comp.plane.view_of()
-    let row_bytes = meta.w.to_u64() * 4u64
+    let row_bytes = meta.w.to_u64() * (if one_byte { 1u64 } else { 4u64 })
     for y in 0..meta.h {
-        render_gray_row(plane, y.to_u64() * plan.stride, meta.w, mut dst, y.to_u64() * row_bytes)
+        gray_row(plane, y.to_u64() * plan.stride, meta.w, mut dst, y.to_u64() * row_bytes, one_byte)
     }
+}
+
+/// Whether the caller's own buffer takes the picture. It fails when it should and has another size.
+priv fn jpeg_onto(mode: OutMode, onto: [u8], size: u64) -> bool fails { image.Error } {
+    if mode != .Onto { return false }
+    if onto.len() != size { fail image.Error.Room }
+    true
 }
 
 priv fn jpeg_write_out_u8(mode: OutMode, size: u64, mut out: Vec<u8>, f: (mut [u8]) -> ()) {
@@ -432,8 +446,10 @@ priv fn jpeg_write_out_u8(mode: OutMode, size: u64, mut out: Vec<u8>, f: (mut [u
     })
 }
 
-priv fn render_gray_into(comp: Component, plan: SamplePlan, meta: Metadata, mode: OutMode, mut out: Vec<u8>) {
-    jpeg_write_out_u8(mode, meta.w.to_u64() * meta.h.to_u64() * 4u64, mut out, { mut dst: [u8] => render_gray_dst(comp, plan, meta, mut dst) })
+priv fn render_gray_into(comp: Component, plan: SamplePlan, meta: Metadata, one_byte: bool, mode: OutMode, mut out: Vec<u8>, mut onto: [u8]) fails { image.Error } {
+    let size = meta.w.to_u64() * meta.h.to_u64() * (if one_byte { 1u64 } else { 4u64 })
+    if jpeg_onto(mode, onto, size)? { render_gray_dst(comp, plan, meta, one_byte, mut onto); return }
+    jpeg_write_out_u8(mode, size, mut out, { mut dst: [u8] => render_gray_dst(comp, plan, meta, one_byte, mut dst) })
 }
 
 @overflow(wrap)
